@@ -1,0 +1,38 @@
+{
+  "name": "rds-pg14-audit",
+  "version": "1.0.0",
+  "description": "Estimate AWS RDS PostgreSQL 11-14 Extended Support surcharges from AWS CLI JSON or Infrastructure-as-Code repositories.",
+  "license": "MIT",
+  "bin": {
+    "rds-pg14-audit": "./cli.js"
+  },
+  "main": "cli.js",
+  "files": [
+    "cli.js",
+    "README.md",
+    "SKILL.md",
+    "LICENSE"
+  ],
+  "scripts": {
+    "test": "node test.js"
+  },
+  "engines": {
+    "node": ">=20"
+  },
+  "keywords": [
+    "aws",
+    "rds",
+    "postgresql",
+    "extended-support",
+    "terraform",
+    "cdk",
+    "cloudformation",
+    "finops",
+    "cli"
+  ],
+  "repository": {
+    "type": "git",
+    "url": "git+https://github.com/stephanet88/rds-pg14-audit.git"
+  },
+  "dependencies": {}
+}
