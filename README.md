@@ -46,7 +46,7 @@ Exposure detail:
     Monthly: $146.00 Y1-2, $292.00 Y3 | Annual: $1,752.00 Y1-2, $3,504.00 Y3 | 3-year: $7,008.00
     Location: main.tf:13
 
-Exit Kit for this surcharge (agent SKILL.md + upgrade runbook, EUR 59 solo / EUR 99 team): https://ackly.app/rds/
+Exit Kit for this surcharge (agent SKILL.md + upgrade runbook, EUR 59 solo / EUR 99 team): https://ackly.app/rds/#kit
 ```
 
 The last line only appears in terminal output, and only when exposure is found. `--json` and `--md` never contain it.
@@ -261,7 +261,7 @@ The CLI and the audit skill are free and MIT licensed. If you want your agent to
 | Solo, 1 team or AWS account | EUR 59 | [buy.stripe.com](https://buy.stripe.com/9B69AT4b89fO0ii1zocfK0j) |
 | Team, up to 5 repos or accounts | EUR 99 | [buy.stripe.com](https://buy.stripe.com/5kQ7sL23077G1mm1zocfK0k) |
 
-Details, a free calculator and free read-only preflight SQL: https://ackly.app/rds/
+Details, a free calculator and free read-only preflight SQL: https://ackly.app/rds/#kit
 
 ## Tests
 
