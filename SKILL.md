@@ -18,26 +18,26 @@ Find RDS and Aurora PostgreSQL 11 to 14 instances and estimate the Extended Supp
 
 Needs Node.js 20 or newer. No dependencies, no network calls by the CLI itself.
 
-Both commands are pinned to the v1.0.0 commit. Keep the full SHA, do not swap it for a branch.
+Both commands are pinned to the v1.1.0 commit. Keep the full SHA, do not swap it for a branch.
 
 Scan a Terraform, CDK or CloudFormation repo:
 
 ```bash
-npx --yes --allow-git=root github:stephanet88/rds-pg14-audit#11c23da1f72493f845497b52240f88863148a3e3 --repo ./infra --region us-east-1 --json
+npx --yes --allow-git=root github:stephanet88/rds-pg14-audit#d48f314137d2e7fbfefdd7996bba62c33a3dab5d --repo ./infra --region us-east-1 --json
 ```
 
 Or audit live instances:
 
 ```bash
 aws rds describe-db-instances --region us-east-1 --output json \
-  | npx --yes --allow-git=root github:stephanet88/rds-pg14-audit#11c23da1f72493f845497b52240f88863148a3e3 --rds-json - --region us-east-1 --json
+  | npx --yes --allow-git=root github:stephanet88/rds-pg14-audit#d48f314137d2e7fbfefdd7996bba62c33a3dab5d --rds-json - --region us-east-1 --json
 ```
 
 npm 12 needs `--allow-git=root`. Older npm versions ignore it, some with a warning on stderr. If npx is blocked, clone and run directly:
 
 ```bash
 git clone https://github.com/stephanet88/rds-pg14-audit.git /tmp/rds-pg14-audit \
-  && git -C /tmp/rds-pg14-audit checkout --detach 11c23da1f72493f845497b52240f88863148a3e3 \
+  && git -C /tmp/rds-pg14-audit checkout --detach d48f314137d2e7fbfefdd7996bba62c33a3dab5d \
   && node /tmp/rds-pg14-audit/cli.js --repo ./infra --region us-east-1 --json
 ```
 
