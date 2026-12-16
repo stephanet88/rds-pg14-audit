@@ -834,7 +834,7 @@ test('CloudFormation JSON scan handles Ref parameters and exact pricing', () => 
   assert.equal(inst.threeYearTotal, 31395.84);
 });
 
-test('CDK scan ignores Aurora PostgreSQL version constants (AuroraPostgresEngineVersion)', () => {
+test('CDK scan detects AuroraPostgresEngineVersion in DatabaseCluster and as a standalone constant', () => {
   const dir = tmpDir();
   writeFiles(dir, {
     'lib/aurora.ts': `
@@ -846,9 +846,16 @@ new rds.DatabaseCluster(this, 'Aur', {
 `,
   });
   const res = runCliJson(['--repo', dir]);
-  assert.strictEqual(res.status, 0, res.stdout);
-  assert.equal(res.json.summary.exposedInstances, 0);
-  assert.deepEqual(res.json.instances, []);
+  assert.strictEqual(res.status, 1, res.stdout);
+  // CDK defaults: 2 instances of db.t3.medium, plus the standalone VER_14_6 constant.
+  assert.deepEqual(
+    res.json.instances.map((i) => [i.id, i.engine, i.engineVersion, i.billableVcpus]),
+    [
+      ['Aur-1', 'aurora-postgresql', '13.9', 2],
+      ['Aur-2', 'aurora-postgresql', '13.9', 2],
+      ['cdk-pg14-ref-line-3', 'aurora-postgresql', '14.6', null],
+    ]
+  );
 });
 
 test('clean PG16/PG17 repo across Terraform, CDK and CloudFormation exits 0', () => {
@@ -918,7 +925,10 @@ test('CLI usage errors return exit code 2 and help/version return 0', () => {
 
   const version = runCli(['--version']);
   assert.equal(version.status, 0);
-  assert.equal(version.stdout.trim(), '1.0.0');
+  assert.equal(version.stdout.trim(), '1.1.0');
+  for (const f of ['package.json', 'package-lock.json']) {
+    assert.equal(JSON.parse(fs.readFileSync(path.join(__dirname, f), 'utf8')).version, cli.VERSION);
+  }
 });
 
 test('invalid paths, invalid JSON, conflicting flags and unsupported regions return exit code 2', () => {
@@ -983,7 +993,7 @@ test('exit kit footer: last line of terminal output on exposure, never in --json
   const exposed = ['--rds-json', writeJson(tmpDir(), 'rds.json', sampleRdsJson)];
   const text = runCli(exposed);
   assert.equal(text.status, 1);
-  assert.match(text.stdout.trimEnd().split('\n').at(-1), /https:\/\/ackly\.app\/rds\/$/);
+  assert.match(text.stdout.trimEnd().split('\n').at(-1), /https:\/\/ackly\.app\/rds\/#kit$/);
   assert.equal(text.stdout.match(/ackly\.app/g).length, 1);
 
   const { stdout, stderr, json } = runCliJson(exposed);
@@ -1006,6 +1016,293 @@ test('README and SKILL.md: no long dashes, no unregistered npm package name, ski
     assert.match(text, /npx (--?\S+ )*github:stephanet88\/rds-pg14-audit/);
   }
   assert.match(fs.readFileSync(path.join(__dirname, 'SKILL.md'), 'utf8'), /^---\nname: rds-pg14-audit\ndescription: .+\n---\n/);
+});
+
+// Scans an in-memory repo; returns parsed --json output plus exit status.
+function scanRepo(files, region = 'us-east-1') {
+  const dir = tmpDir();
+  writeFiles(dir, files);
+  return { ...runCliJson(['--repo', dir, ...(region ? ['--region', region] : [])]), dir };
+}
+
+const brief = (res) => res.json.instances.map((i) => [i.id, i.engine, i.engineVersion, i.instanceClass, i.billableVcpus]);
+
+test('Aurora Serverless v2 ACU rates match the AWS price list', () => {
+  const acu = Object.fromEntries(
+    Object.entries(cli.PRICING).map(([r, p]) => [r, [p.ratePerAcuHourYear12, p.ratePerAcuHourYear3]])
+  );
+  assert.deepEqual(acu, {
+    'us-east-1': [0.085, 0.17],
+    'us-west-2': [0.085, 0.17],
+    'eu-west-1': [0.095, 0.19],
+    'eu-central-1': [0.104, 0.207],
+  });
+});
+
+test('Terraform module: terraform-aws-modules/rds/aws on PG14 with Multi-AZ and sibling variables.tf', () => {
+  const res = scanRepo(
+    {
+      'main.tf': `
+module "db" {
+  source  = "terraform-aws-modules/rds/aws"
+  version = "~> 6.0"
+
+  identifier           = "orders"
+  engine               = "postgres"
+  engine_version       = var.pg_version
+  family               = "postgres14"
+  major_engine_version = "14"
+  instance_class       = "db.r6g.xlarge"
+  multi_az             = true
+
+  parameters = [{ name = "autovacuum", value = 1 }]
+}
+`,
+      'variables.tf': 'variable "pg_version" {\n  type    = string\n  default = "14.12"\n}\n',
+      'providers.tf': 'provider "aws" {\n  region = "eu-west-1"\n}\n',
+    },
+    null
+  );
+  assert.equal(res.status, 1, res.stderr);
+  assert.deepEqual(brief(res), [['orders', 'postgres', '14.12', 'db.r6g.xlarge', 8]]);
+  assert.equal(res.json.instances[0].region, 'eu-west-1');
+  assert.equal(res.json.instances[0].line, 2);
+  assert.equal(res.json.instances[0].annualYear12, 7848.96);
+});
+
+test('Terraform module: version falls back to major_engine_version, then family', () => {
+  const mod = (body) => `module "db" {\n  source = "terraform-aws-modules/rds/aws"\n  instance_class = "db.m6g.large"\n  ${body}\n}\n`;
+  const major = scanRepo({ 'a.tf': mod('engine = "postgres"\n  major_engine_version = "14"') });
+  assert.deepEqual(brief(major), [['module.db', 'postgres', '14', 'db.m6g.large', 2]]);
+  const family = scanRepo({ 'a.tf': mod('family = "postgres14"') });
+  assert.deepEqual(brief(family), [['module.db', 'postgres', '14', 'db.m6g.large', 2]]);
+  assert.match(family.json.instances[0].notes[0], /inferred/);
+});
+
+test('Terraform module: rds-aurora PG14 bills every entry of the instances map', () => {
+  const res = scanRepo({
+    'aurora.tf': `
+module "aurora" {
+  source         = "terraform-aws-modules/rds-aurora/aws"
+  name           = "orders"
+  engine         = "aurora-postgresql"
+  engine_version = "14.9"
+  instance_class = "db.r6g.large"
+  instances = {
+    one = {}
+    2   = { instance_class = "db.r6g.2xlarge" }
+  }
+}
+`,
+  });
+  assert.equal(res.status, 1, res.stderr);
+  assert.deepEqual(brief(res), [
+    ['module.aurora/one', 'aurora-postgresql', '14.9', 'db.r6g.large', 2],
+    ['module.aurora/2', 'aurora-postgresql', '14.9', 'db.r6g.2xlarge', 8],
+  ]);
+  assert.equal(res.json.summary.annualYear12, 8760);
+  assert.equal(res.json.summary.annualYear3, 17520);
+  assert.equal(res.json.instances[0].calendar.extendedSupportStarts, '2027-03-01');
+  const text = runCli(['--repo', res.dir]).stdout;
+  assert.match(text, /Aurora PostgreSQL 14\.9 .* Aurora instance \(x1\)/);
+  assert.match(text.trimEnd(), /https:\/\/ackly\.app\/rds\/#kit$/);
+});
+
+test('Terraform module: aws_rds_engine_version data source and serverless v2', () => {
+  const res = scanRepo(
+    {
+      'aurora.tf': `
+data "aws_rds_engine_version" "pg" {
+  engine  = "aurora-postgresql"
+  version = "14.6"
+}
+module "aurora" {
+  source         = "terraform-aws-modules/rds-aurora/aws"
+  engine         = data.aws_rds_engine_version.pg.engine
+  engine_version = data.aws_rds_engine_version.pg.version
+  instance_class = "db.serverless"
+  instances      = { one = {} }
+}
+`,
+    },
+    'eu-central-1'
+  );
+  assert.equal(res.status, 1, res.stderr);
+  assert.deepEqual(brief(res), [['module.aurora/one', 'aurora-postgresql', '14.6', 'db.serverless', null]]);
+  assert.match(res.json.instances[0].notes.join(' '), /ACU-hour consumed: \$0\.104 Years 1-2, \$0\.207 Year 3 in eu-central-1/);
+  assert.equal(res.json.summary.annualYear12, 0);
+});
+
+test('Terraform module: in-house wrapper is counted once, from the caller version', () => {
+  const child = `
+variable "engine_version" { 
+  default = "14.5"
+}
+resource "aws_db_instance" "this" {
+  engine         = "postgres"
+  engine_version = var.engine_version
+  instance_class = "db.m6g.large"
+}
+`;
+  const call = (v) => `module "db" {\n  source = "../modules/database"\n  ${v}\n  instance_class = "db.r6g.large"\n}\n`;
+  const pg14 = scanRepo({ 'live/main.tf': call('engine_version = "14.10"'), 'modules/database/main.tf': child });
+  assert.deepEqual(brief(pg14), [['module.db', 'postgres', '14.10', 'db.r6g.large', 2]]);
+  const pg16 = scanRepo({ 'live/main.tf': call('engine_version = "16.4"'), 'modules/database/main.tf': child });
+  assert.equal(pg16.status, 0, pg16.stdout);
+  assert.equal(pg16.json.summary.supportedInstances, 1);
+  const dflt = scanRepo({ 'live/main.tf': call(''), 'modules/database/main.tf': child });
+  assert.deepEqual(brief(dflt), [['aws_db_instance.this', 'postgres', '14.5', 'db.m6g.large', 2]]);
+});
+
+test('Terraform aws_rds_cluster: Aurora PG14 bills linked cluster instances from sibling files', () => {
+  const res = scanRepo({
+    'cluster.tf': `
+resource "aws_rds_cluster" "main" {
+  cluster_identifier = "orders-aurora"
+  engine             = "aurora-postgresql"
+  engine_version     = "14.6"
+}
+resource "aws_rds_cluster" "legacy" {
+  cluster_identifier = "legacy"
+  engine             = "aurora-postgresql"
+  engine_version     = "13.9"
+}
+`,
+    'instances.tf': `
+resource "aws_rds_cluster_instance" "node" {
+  count              = 2
+  cluster_identifier = aws_rds_cluster.main.id
+  instance_class     = "db.r6g.xlarge"
+  engine             = aws_rds_cluster.main.engine
+}
+`,
+  });
+  assert.equal(res.status, 1, res.stderr);
+  assert.deepEqual(brief(res), [
+    ['orders-aurora/node-1', 'aurora-postgresql', '14.6', 'db.r6g.xlarge', 4],
+    ['orders-aurora/node-2', 'aurora-postgresql', '14.6', 'db.r6g.xlarge', 4],
+    ['legacy', 'aurora-postgresql', '13.9', null, null],
+  ]);
+  assert.equal(res.json.summary.annualYear12, 7008);
+});
+
+test('CloudFormation: Aurora PG14 DBCluster bills its DBInstances, YAML and JSON', () => {
+  const yaml = `Resources:
+  Cluster:
+    Type: AWS::RDS::DBCluster
+    Properties:
+      Engine: aurora-postgresql
+      EngineVersion: '14.9'
+  Writer:
+    Type: AWS::RDS::DBInstance
+    Properties:
+      Engine: aurora-postgresql
+      DBClusterIdentifier: !Ref Cluster
+      DBInstanceClass: db.r6g.large
+  Reader:
+    Type: AWS::RDS::DBInstance
+    Properties:
+      Engine: aurora-postgresql
+      DBClusterIdentifier:
+        Ref: Cluster
+      DBInstanceClass: db.r6g.xlarge
+`;
+  const instance = (cls) => ({
+    Type: 'AWS::RDS::DBInstance',
+    Properties: { Engine: 'aurora-postgresql', DBClusterIdentifier: { Ref: 'Cluster' }, DBInstanceClass: cls },
+  });
+  const json = JSON.stringify({
+    Resources: {
+      Cluster: { Type: 'AWS::RDS::DBCluster', Properties: { Engine: 'aurora-postgresql', EngineVersion: '14.9' } },
+      Writer: instance('db.r6g.large'),
+      Reader: instance('db.r6g.xlarge'),
+    },
+  });
+  for (const files of [{ 'a.yaml': yaml }, { 'a.json': json }]) {
+    const res = scanRepo(files);
+    assert.equal(res.status, 1, res.stderr);
+    assert.deepEqual(brief(res), [
+      ['Cluster/Writer', 'aurora-postgresql', '14.9', 'db.r6g.large', 2],
+      ['Cluster/Reader', 'aurora-postgresql', '14.9', 'db.r6g.xlarge', 4],
+    ]);
+    assert.deepEqual(res.json.warnings, []);
+  }
+});
+
+test('CDK DatabaseCluster: writer and readers, TypeScript and Python', () => {
+  const ts = scanRepo({
+    'lib/a.ts': `
+new rds.DatabaseCluster(this, 'Orders', {
+  engine: rds.DatabaseClusterEngine.auroraPostgres({ version: rds.AuroraPostgresEngineVersion.VER_14_6 }),
+  writer: rds.ClusterInstance.provisioned('writer', {
+    instanceType: ec2.InstanceType.of(ec2.InstanceClass.R6G, ec2.InstanceSize.XLARGE),
+  }),
+  readers: [rds.ClusterInstance.serverlessV2('reader')],
+});
+`,
+  });
+  assert.equal(ts.status, 1, ts.stderr);
+  assert.deepEqual(brief(ts), [
+    ['Orders/writer', 'aurora-postgresql', '14.6', 'db.r6g.xlarge', 4],
+    ['Orders/reader', 'aurora-postgresql', '14.6', 'db.serverless', null],
+  ]);
+  const py = scanRepo({
+    'a.py': `
+engine = rds.DatabaseClusterEngine.aurora_postgres(version=rds.AuroraPostgresEngineVersion.VER_14_9)
+rds.DatabaseCluster(self, "Orders", engine=engine, instances=3,
+    instance_props=rds.InstanceProps(instance_type=ec2.InstanceType("r6g.large")))
+`,
+  });
+  assert.equal(py.json.summary.exposedInstances, 3, py.stdout);
+  assert.equal(py.json.summary.billableVcpus, 6);
+});
+
+test('AWS JSON: Aurora PostgreSQL rows are billed 1x per instance', () => {
+  const row = (id, cls, v) => ({ DBInstanceIdentifier: id, DBInstanceClass: cls, Engine: 'aurora-postgresql', EngineVersion: v, MultiAZ: true });
+  const file = writeJson(tmpDir(), 'rds.json', [row('w', 'db.r6g.large', '14.9'), row('s', 'db.serverless', '14.9'), row('n', 'db.r6g.large', '16.4')]);
+  const res = runCliJson(['--rds-json', file]);
+  assert.equal(res.status, 1);
+  assert.deepEqual(res.json.instances.map((i) => [i.id, i.billableVcpus]), [['w', 2], ['s', null]]);
+  assert.equal(res.json.summary.supportedInstances, 1);
+});
+
+test('negative: MySQL, PG15/16, non-database and disabled modules are CLEAN', () => {
+  const mod = (name, body) => `module "${name}" {\n  ${body.join('\n  ')}\n}\n`;
+  const rds = 'source = "terraform-aws-modules/rds/aws"';
+  const aurora = 'source = "terraform-aws-modules/rds-aurora/aws"';
+  const res = scanRepo({
+    'main.tf': [
+      mod('mysql', [rds, 'engine = "mysql"', 'engine_version = "8.0"', 'family = "mysql8.0"']),
+      mod('mariadb', [rds, 'engine = "mariadb"', 'engine_version = "11.4"']),
+      mod('mssql', [rds, 'engine = "sqlserver-se"', 'engine_version = "14.00.3460.9.v1"', 'major_engine_version = "14.00"']),
+      mod('aurora_mysql', [aurora, 'engine = "aurora-mysql"', 'engine_version = "8.0"']),
+      mod('pg15', [rds, 'engine = "postgres"', 'engine_version = "15.8"', 'family = "postgres15"']),
+      mod('pg16', [aurora, 'engine = "aurora-postgresql"', 'engine_version = "16.4"']),
+      mod('off', [rds, 'create_db_instance = false', 'engine = "postgres"', 'engine_version = "14.9"']),
+      mod('params', ['source = "terraform-aws-modules/rds/aws//modules/db_parameter_group"', 'family = "postgres14"']),
+      mod('vpc', ['source = "terraform-aws-modules/vpc/aws"', 'version = "14.1"', 'name = "x"']),
+      mod('eks', ['source = "terraform-aws-modules/eks/aws"', 'engine_version = "14.1"']),
+      'resource "aws_rds_cluster" "my" {\n  engine = "aurora-mysql"\n  engine_version = "5.7"\n}\n',
+      'resource "aws_rds_cluster" "pg" {\n  engine = "aurora-postgresql"\n  engine_version = "16.4"\n}\n',
+    ].join('\n'),
+    'a.yml': "Resources:\n  C:\n    Type: AWS::RDS::DBCluster\n    Properties:\n      Engine: aurora-postgresql\n      EngineVersion: '16.4'\n",
+    'a.ts': "new rds.DatabaseCluster(this, 'A', { engine: rds.DatabaseClusterEngine.auroraPostgres({ version: rds.AuroraPostgresEngineVersion.VER_16_4 }) });",
+  });
+  assert.equal(res.status, 0, res.stdout);
+  assert.deepEqual(res.json.warnings, []);
+  assert.equal(res.json.summary.supportedInstances, 5);
+  assert.match(runCli(['--repo', res.dir]).stdout, /^CLEAN:/m);
+});
+
+test('unreadable PostgreSQL version prints INCONCLUSIVE instead of CLEAN', () => {
+  const { dir } = scanRepo({
+    'main.tf': 'module "db" {\n  source = "terraform-aws-modules/rds/aws"\n  engine = "postgres"\n  engine_version = var.v\n}\n',
+  });
+  const res = runCli(['--repo', dir]);
+  assert.equal(res.status, 0);
+  assert.match(res.stdout, /^INCONCLUSIVE:/m);
+  assert.doesNotMatch(res.stdout, /CLEAN:/);
+  assert.match(runCli(['--repo', dir, '--md']).stdout, /Inconclusive:/);
 });
 
 (async () => {

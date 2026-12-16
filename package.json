@@ -1,6 +1,6 @@
 {
   "name": "rds-pg14-audit",
-  "version": "1.0.0",
+  "version": "1.1.0",
   "description": "Estimate AWS RDS PostgreSQL 11-14 Extended Support surcharges from AWS CLI JSON or Infrastructure-as-Code repositories.",
   "license": "MIT",
   "bin": {

@@ -5,7 +5,7 @@ const fs = require('node:fs');
 const path = require('node:path');
 
 const TOOL = 'rds-pg14-audit';
-const VERSION = '1.0.0';
+const VERSION = '1.1.0';
 const HOURS_PER_MONTH = 730;
 const HOURS_PER_YEAR = 8760;
 
@@ -16,32 +16,43 @@ class UsageError extends Error {
   }
 }
 
-// USD per billable vCPU-hour. Year 3 is exactly 2x the Year 1-2 rate.
+// USD per billable vCPU-hour, same rate for RDS and provisioned Aurora PostgreSQL.
+// Year 3 is exactly 2x the Year 1-2 rate. Aurora Serverless v2 is billed per
+// ACU-hour instead. Source: AWS Price List API, AmazonRDS offer, 2026-12-15.
 const PRICING = {
   'us-east-1': {
     label: 'US East (N. Virginia)',
     ratePerVcpuHourYear12: 0.100,
     ratePerVcpuHourYear3: 0.200,
+    ratePerAcuHourYear12: 0.085,
+    ratePerAcuHourYear3: 0.170,
   },
   'us-west-2': {
     label: 'US West (Oregon)',
     ratePerVcpuHourYear12: 0.100,
     ratePerVcpuHourYear3: 0.200,
+    ratePerAcuHourYear12: 0.085,
+    ratePerAcuHourYear3: 0.170,
   },
   'eu-west-1': {
     label: 'Europe (Ireland)',
     ratePerVcpuHourYear12: 0.112,
     ratePerVcpuHourYear3: 0.224,
+    ratePerAcuHourYear12: 0.095,
+    ratePerAcuHourYear3: 0.190,
   },
   'eu-central-1': {
     label: 'Europe (Frankfurt)',
     ratePerVcpuHourYear12: 0.122,
     ratePerVcpuHourYear3: 0.244,
+    ratePerAcuHourYear12: 0.104,
+    ratePerAcuHourYear3: 0.207,
   },
 };
 
 const SUPPORTED_REGIONS = Object.keys(PRICING);
 
+// AWS publishes the same dates for RDS and Aurora PostgreSQL 11-14.
 const CALENDAR = {
   11: {
     standardSupportEnds: '2024-02-29',
@@ -144,6 +155,8 @@ Pricing (USD per billable vCPU-hour):
   eu-west-1            : $0.112 Years 1-2 | $0.224 Year 3
   eu-central-1         : $0.122 Years 1-2 | $0.244 Year 3
 
+Aurora PostgreSQL uses the same vCPU rates, 1x per cluster instance.
+Aurora Serverless v2 is billed per ACU-hour and is excluded from totals.
 Multi-AZ doubles billable vCPUs. Read replicas are billed 1-for-1.
 Reserved Instances and Savings Plans do not discount Extended Support.`;
 
@@ -199,6 +212,27 @@ function normalizeEngine(value) {
 function isPostgresEngine(value) {
   const engine = normalizeEngine(value);
   return engine === 'postgres' || engine === 'postgresql';
+}
+
+function isAuroraPostgresEngine(value) {
+  return normalizeEngine(value) === 'aurora-postgresql';
+}
+
+function engineLabel(finding) {
+  return isAuroraPostgresEngine(finding.engine) ? 'Aurora PostgreSQL' : 'PostgreSQL';
+}
+
+function isServerlessClass(instanceClass) {
+  return String(instanceClass).trim().toLowerCase() === 'db.serverless';
+}
+
+function classWarning(prefix, instanceClass, noun = 'instance class') {
+  if (isServerlessClass(instanceClass)) {
+    return `${prefix} is Aurora Serverless v2, billed per ACU-hour consumed; excluded from totals.`;
+  }
+  return `${prefix} has unknown or missing ${noun}${
+    instanceClass ? ` "${instanceClass}"` : ''
+  }; vCPU count unknown, excluded from totals.`;
 }
 
 function lookupVcpu(instanceClass) {
@@ -258,6 +292,7 @@ function getPricing(region) {
 }
 
 function billingLabel(finding) {
+  if (finding.billingMode === 'aurora-instance') return 'Aurora instance (x1)';
   if (finding.billingMode === 'multi-az-cluster' || finding.billingMultiplier === 3) {
     return 'Multi-AZ cluster (x3)';
   }
@@ -291,7 +326,8 @@ function createFinding(params) {
   else multiplier = multiAz ? 2 : 1;
 
   let billingMode;
-  if (multiplier === 3) billingMode = 'multi-az-cluster';
+  if (isAuroraPostgresEngine(engine)) billingMode = 'aurora-instance';
+  else if (multiplier === 3) billingMode = 'multi-az-cluster';
   else if (role === 'read-replica') billingMode = multiAz ? 'multi-az-read-replica' : 'single-az-read-replica';
   else billingMode = multiAz ? 'multi-az' : 'single-az';
 
@@ -323,6 +359,14 @@ function createFinding(params) {
     };
   }
 
+  const allNotes = notes.filter(Boolean);
+  if (isServerlessClass(instanceClass)) {
+    const p = PRICING[rates.region];
+    allNotes.push(
+      `Aurora Serverless v2 Extended Support is billed per ACU-hour consumed: ${fmtRate(p.ratePerAcuHourYear12)} Years 1-2, ${fmtRate(p.ratePerAcuHourYear3)} Year 3 in ${rates.region}. Not included in totals because it depends on usage.`
+    );
+  }
+
   const calendar = CALENDAR[majorVersion] ? { ...CALENDAR[majorVersion] } : null;
 
   return {
@@ -351,8 +395,37 @@ function createFinding(params) {
     annualYear3: cost.annualYear3,
     threeYearTotal: cost.threeYearTotal,
     calendar,
-    notes: notes.filter(Boolean),
+    notes: allNotes,
   };
+}
+
+// Aurora bills every cluster instance separately, so one finding per instance.
+// members: [{ name, instanceClass, copies, notes }]
+function auroraClusterFindings({ id, members, warnings, where, base }) {
+  const list = members.length
+    ? members
+    : [{ name: null, instanceClass: null, copies: 1, notes: ['No cluster instances found for this Aurora cluster.'] }];
+  const findings = [];
+  for (const member of list) {
+    const memberId = member.name ? `${id}/${member.name}` : id;
+    if (lookupVcpu(member.instanceClass) == null) {
+      warnings.push(classWarning(`${where} (${memberId})`, member.instanceClass));
+    }
+    const copies = member.copies == null ? 1 : member.copies;
+    for (let copy = 0; copy < copies; copy += 1) {
+      findings.push(
+        createFinding({
+          ...base,
+          engine: 'aurora-postgresql',
+          id: copies > 1 ? `${memberId}-${copy + 1}` : memberId,
+          instanceClass: member.instanceClass,
+          role: 'cluster-instance',
+          notes: member.notes || [],
+        })
+      );
+    }
+  }
+  return findings;
 }
 
 function summarize(findings, stats) {
@@ -401,6 +474,8 @@ function buildResult({ mode, source, findings, warnings, stats }) {
       name: PRICING[r].label,
       ratePerVcpuHourYear12: PRICING[r].ratePerVcpuHourYear12,
       ratePerVcpuHourYear3: PRICING[r].ratePerVcpuHourYear3,
+      ratePerAcuHourYear12: PRICING[r].ratePerAcuHourYear12,
+      ratePerAcuHourYear3: PRICING[r].ratePerAcuHourYear3,
     };
   }
 
@@ -478,7 +553,8 @@ function auditRdsJson(text, { label, explicitRegion }) {
     }
     const id = row.DBInstanceIdentifier != null ? String(row.DBInstanceIdentifier) : `db-instance-${idx + 1}`;
     const engine = normalizeEngine(row.Engine);
-    if (!isPostgresEngine(engine)) continue;
+    const isAurora = isAuroraPostgresEngine(engine);
+    if (!isPostgresEngine(engine) && !isAurora) continue;
 
     const engineVersion = row.EngineVersion != null ? String(row.EngineVersion) : '';
     const major = parseMajorVersion(engineVersion);
@@ -494,9 +570,7 @@ function auditRdsJson(text, { label, explicitRegion }) {
 
     const instanceClass = row.DBInstanceClass != null ? String(row.DBInstanceClass) : null;
     if (lookupVcpu(instanceClass) == null) {
-      warnings.push(
-        `Instance ${id}: unknown or missing instance class${instanceClass ? ` "${instanceClass}"` : ''}; vCPU count unknown, excluded from totals.`
-      );
+      warnings.push(classWarning(`Instance ${id}`, instanceClass));
     }
 
     const isReplica =
@@ -504,8 +578,8 @@ function auditRdsJson(text, { label, explicitRegion }) {
       String(row.ReadReplicaSourceDBInstanceIdentifier).trim() !== '';
     const isListedReplica =
       row.DBInstanceIdentifier != null && replicaIds.has(String(row.DBInstanceIdentifier));
-    const role = isReplica || isListedReplica ? 'read-replica' : 'primary';
-    const multiAz = row.MultiAZ === true || String(row.MultiAZ).toLowerCase() === 'true';
+    const role = isAurora ? 'cluster-instance' : isReplica || isListedReplica ? 'read-replica' : 'primary';
+    const multiAz = !isAurora && (row.MultiAZ === true || String(row.MultiAZ).toLowerCase() === 'true');
 
     const detectedRegion = regionFromAvailabilityZone(row.AvailabilityZone);
     const region = resolveRegion({
@@ -535,7 +609,7 @@ function auditRdsJson(text, { label, explicitRegion }) {
         id,
         file: label,
         line: null,
-        engine: 'postgres',
+        engine: isAurora ? 'aurora-postgresql' : 'postgres',
         engineVersion,
         majorVersion: major,
         instanceClass,
@@ -890,117 +964,216 @@ function resolveHcl(raw, ctx, seen = new Set()) {
   if (value === 'true') return { resolved: true, value: true };
   if (value === 'false') return { resolved: true, value: false };
   if (/^-?\d+(?:\.\d+)?$/.test(value)) return { resolved: true, value: Number(value) };
+  const data = value.match(/^data\.aws_rds_engine_version\.([A-Za-z0-9_-]+)\.(engine|version|version_actual)$/);
+  if (data) {
+    const attrs = ctx.data && ctx.data[data[1]];
+    const key = `data.${data[1]}.${data[2]}`;
+    if (!attrs || seen.has(key)) return { resolved: false };
+    return resolveHcl(attrs[data[2] === 'engine' ? 'engine' : 'version'], ctx, new Set(seen).add(key));
+  }
   if (/^[A-Za-z_][A-Za-z0-9_.-]*$/.test(value)) return { resolved: true, value };
 
   return { resolved: false };
 }
 
-function scanTerraformFile(relPath, rawText, { explicitRegion }) {
+function eachHclBlock(text, re, fn) {
+  let match;
+  while ((match = re.exec(text))) {
+    const open = match.index + match[0].length - 1;
+    const close = findMatching(text, open);
+    if (close === -1) continue;
+    re.lastIndex = close + 1;
+    fn(match, parseHclAttrs(text.slice(open + 1, close)));
+  }
+}
+
+// Terraform scope is the directory: variables.tf, providers.tf and cluster
+// instances usually live next to, not inside, the file that declares the DB.
+function buildTerraformContext(rawTexts) {
+  const ctx = { vars: {}, locals: {}, data: {}, providers: [], clusterInstances: [], postgresEngine: null };
+  const texts = rawTexts.map((raw) => stripComments(raw, 'hcl'));
+  for (const text of texts) {
+    eachHclBlock(text, /\bvariable\s+"?([A-Za-z0-9_-]+)"?\s*\{/g, (m, attrs) => {
+      if (attrs.default != null) ctx.vars[m[1]] = attrs.default;
+    });
+    eachHclBlock(text, /\blocals\s*\{/g, (m, attrs) => Object.assign(ctx.locals, attrs));
+    eachHclBlock(text, /\bdata\s+"aws_rds_engine_version"\s+"([A-Za-z0-9_-]+)"\s*\{/g, (m, attrs) => {
+      ctx.data[m[1]] = attrs;
+    });
+    eachHclBlock(text, /\bresource\s+"aws_rds_cluster_instance"\s+"([A-Za-z0-9_-]+)"\s*\{/g, (m, attrs) => {
+      ctx.clusterInstances.push({ name: m[1], attrs });
+    });
+  }
+  for (const text of texts) {
+    eachHclBlock(text, /\b(?:resource\s+"aws_(?:db_instance|rds_cluster)"|module)\s+"[^"]+"\s*\{/g, (m, attrs) => {
+      const engine = hclString(attrs.engine, ctx);
+      if (isPostgresEngine(engine) || isAuroraPostgresEngine(engine)) ctx.postgresEngine = engine;
+    });
+    eachHclBlock(text, /\bprovider\s+"aws"\s*\{/g, (m, attrs) => {
+      ctx.providers.push({ alias: hclString(attrs.alias, ctx), region: hclString(attrs.region, ctx) });
+    });
+  }
+  return ctx;
+}
+
+// Resolved literal as a string, or null for references we cannot follow.
+function hclString(raw, ctx) {
+  const res = resolveHcl(raw, ctx);
+  if (!res.resolved || res.value == null) return null;
+  const value = String(res.value).trim();
+  if (!value || value === 'null' || value.includes('${')) return null;
+  if (/^(?:var|local|module|data|each|count|self|aws_[a-z_]+)\./.test(value)) return null;
+  return value;
+}
+
+function hclCopies(attrs, ctx) {
+  if (attrs.count == null) {
+    return { copies: 1, notes: attrs.for_each != null ? ['Uses for_each; estimated as a single copy.'] : [] };
+  }
+  const n = Number(hclString(attrs.count, ctx) ?? NaN);
+  if (Number.isInteger(n) && n >= 0) return { copies: Math.min(n, 100), notes: [] };
+  return { copies: 1, notes: ['count could not be resolved; estimated as a single copy.'] };
+}
+
+// Entries of a literal HCL map of objects: { one = { ... }, 2 = { ... } }.
+// Returns null when the value is not a literal map (for expression, merge(), reference).
+function hclMapEntries(raw, ctx) {
+  let value = String(raw == null ? '' : raw).trim();
+  const ref = value.match(/^(var|local)\.([A-Za-z0-9_-]+)$/);
+  if (ref) value = String((ref[1] === 'var' ? ctx.vars : ctx.locals)[ref[2]] ?? '').trim();
+  if (!value.startsWith('{') || /^\{\s*for\b/.test(value)) return null;
+  const entries = [];
+  eachHclBlock(value.slice(1, -1), /(?:"([^"]+)"|([A-Za-z0-9_-]+))\s*[=:]\s*\{/g, (m, attrs) => {
+    entries.push({ name: m[1] || m[2], attrs });
+  });
+  return entries;
+}
+
+const MODULE_FAMILY_KEYS = [
+  'family',
+  'cluster_family',
+  'db_parameter_group',
+  'db_parameter_group_family',
+  'db_cluster_parameter_group_family',
+];
+
+// Engine and version for a module or resource block.
+// Returns null for anything that is not PostgreSQL, { unresolved } when it may be.
+function detectTerraformPostgres(attrs, ctx, source, childEngine) {
+  if (source != null && /(?:parameter|option|subnet|security)[-_]?group|proxy/i.test(source)) return null;
+  // A local module called without a version is reported from its own files.
+  if (source != null && /^\.\.?\//.test(source) && attrs.engine_version == null) return null;
+
+  let version = hclString(attrs.engine_version, ctx);
+  let family = null;
+  if (source != null) {
+    for (const key of MODULE_FAMILY_KEYS) {
+      const m = (hclString(attrs[key], ctx) || '').match(/^(aurora-)?postgres(?:ql)?(\d+)/i);
+      if (m && !family) family = { aurora: Boolean(m[1]), major: m[2] };
+    }
+    if (parseMajorVersion(version) == null) {
+      version = hclString(attrs.major_engine_version, ctx) || (family && family.major);
+    }
+  }
+
+  const engineRaw = hclString(attrs.engine, ctx) || (attrs.engine == null ? childEngine : null);
+  let aurora;
+  let inferred = false;
+  if (engineRaw != null) {
+    aurora = isAuroraPostgresEngine(engineRaw);
+    if (!aurora && !isPostgresEngine(engineRaw)) return null;
+  } else {
+    const hint =
+      source == null || (/(?:^|[^a-z])(?:rds|aurora|postgres(?:ql)?|pg)(?:[^a-z]|$)/i.test(source) &&
+        !/mysql|mariadb|oracle|sqlserver|mssql/i.test(source));
+    // Without an engine, 12.x to 19.x is a PostgreSQL version shape. 11.x is also MariaDB,
+    // and 14.00 style versions are SQL Server.
+    const shape = /^1[2-9](?:\.[1-9]\d?)?$/.test(version || '');
+    if (!family && !(hint && shape)) {
+      const maybe = hint && attrs.engine != null && parseMajorVersion(version) == null;
+      return maybe ? { unresolved: 'may use PostgreSQL but its engine' } : null;
+    }
+    inferred = true;
+    aurora = family ? family.aurora : /aurora/i.test(source || '');
+  }
+  if (parseMajorVersion(version) == null) {
+    const named = source == null || /rds|aurora|postgres/i.test(source) || attrs.engine_version != null;
+    return named ? { unresolved: 'uses postgres but engine_version' } : null;
+  }
+  // Non-RDS modules can carry their own engine_version (for example DMS 3.x).
+  if (source != null && parseMajorVersion(version) < 9) return null;
+  return { version, aurora, inferred };
+}
+
+function scanTerraformFile(relPath, rawText, { explicitRegion, context, overriddenDirs = new Set(), tfDirs = new Map() }) {
   const text = stripComments(rawText, 'hcl');
   const findings = [];
   const warnings = [];
+  const localModuleDirs = [];
   let supported = 0;
-
-  const ctx = { vars: {}, locals: {} };
-
-  const varRe = /\bvariable\s+"?([A-Za-z0-9_-]+)"?\s*\{/g;
+  const ctx = context || buildTerraformContext([rawText]);
+  const providers = ctx.providers;
+  const dir = path.posix.dirname(relPath);
   let match;
-  while ((match = varRe.exec(text))) {
-    const open = match.index + match[0].length - 1;
-    const close = findMatching(text, open);
-    if (close === -1) break;
-    const attrs = parseHclAttrs(text.slice(open + 1, close));
-    if (attrs.default != null) ctx.vars[match[1]] = attrs.default;
-    varRe.lastIndex = close + 1;
-  }
 
-  const localsRe = /\blocals\s*\{/g;
-  while ((match = localsRe.exec(text))) {
-    const open = match.index + match[0].length - 1;
-    const close = findMatching(text, open);
-    if (close === -1) break;
-    const attrs = parseHclAttrs(text.slice(open + 1, close));
-    for (const [key, value] of Object.entries(attrs)) ctx.locals[key] = value;
-    localsRe.lastIndex = close + 1;
-  }
-
-  const providers = [];
-  const provRe = /\bprovider\s+"aws"\s*\{/g;
-  while ((match = provRe.exec(text))) {
-    const open = match.index + match[0].length - 1;
-    const close = findMatching(text, open);
-    if (close === -1) break;
-    const attrs = parseHclAttrs(text.slice(open + 1, close));
-    const aliasRes = resolveHcl(attrs.alias, ctx);
-    const regionRes = resolveHcl(attrs.region, ctx);
-    providers.push({
-      alias: aliasRes.resolved ? String(aliasRes.value) : null,
-      region: regionRes.resolved ? String(regionRes.value) : null,
-    });
-    provRe.lastIndex = close + 1;
-  }
-
-  const resRe = /\bresource\s+"?(aws_db_instance|aws_rds_cluster)"?\s+"?([A-Za-z0-9_-]+)"?\s*\{/g;
+  const resRe = /\b(?:resource\s+"?(aws_db_instance|aws_rds_cluster)"?|module)\s+"?([A-Za-z0-9_-]+)"?\s*\{/g;
   while ((match = resRe.exec(text))) {
     const open = match.index + match[0].length - 1;
     const close = findMatching(text, open);
-    if (close === -1) break;
-    const type = match[1];
+    if (close === -1) continue;
+    const type = match[1] || 'module';
+    const isModule = type === 'module';
     const name = match[2];
-    const body = text.slice(open + 1, close);
-    const attrs = parseHclAttrs(body);
+    const attrs = parseHclAttrs(text.slice(open + 1, close));
     const line = lineAt(text, match.index);
     resRe.lastIndex = close + 1;
 
-    const countRes = resolveHcl(attrs.count, ctx);
-    let copies = 1;
-    if (countRes.resolved) {
-      const n = Number(countRes.value);
-      if (Number.isFinite(n) && n === 0) continue;
-      if (Number.isFinite(n) && n > 1 && Number.isInteger(n)) copies = Math.min(n, 100);
-    }
+    const { copies, notes: copyNotes } = hclCopies(attrs, ctx);
+    if (copies === 0) continue;
 
-    const engineRes = resolveHcl(attrs.engine, ctx);
-    if (!engineRes.resolved || !isPostgresEngine(engineRes.value)) continue;
-
-    const versionRes = resolveHcl(attrs.engine_version, ctx);
-    if (!versionRes.resolved) {
-      warnings.push(`${relPath}:${line}: ${type}.${name} uses postgres but engine_version could not be resolved; skipped.`);
+    const source = isModule ? hclString(attrs.source, ctx) || '' : null;
+    if (isModule && ['create', 'create_db_instance', 'create_cluster'].some((k) => hclString(attrs[k], ctx) === 'false')) {
       continue;
     }
-    const engineVersion = String(versionRes.value).trim();
+
+    const childDir = isModule && /^\.\.?\//.test(source) ? path.posix.join(dir, source).replace(/\/$/, '') : null;
+    const child = tfDirs.get(childDir);
+    const detected = detectTerraformPostgres(attrs, ctx, source, child ? child.postgresEngine : null);
+    if (!detected) continue;
+    // The module call already sets this version; do not also count the module's own default.
+    if (!isModule && overriddenDirs.has(dir) && /\bvar\./.test(attrs.engine_version || '')) continue;
+    if (detected.unresolved) {
+      warnings.push(`${relPath}:${line}: ${type}.${name} ${detected.unresolved} could not be resolved; skipped.`);
+      continue;
+    }
+    const engineVersion = detected.version;
     const major = parseMajorVersion(engineVersion);
-    if (major == null) {
-      warnings.push(`${relPath}:${line}: ${type}.${name} has unparseable engine_version "${engineVersion}"; skipped.`);
-      continue;
-    }
+    if (childDir) localModuleDirs.push(childDir);
     if (major >= 15) {
       supported += copies;
       continue;
     }
 
-    const isCluster = type === 'aws_rds_cluster';
+    const isCluster =
+      type === 'aws_rds_cluster' ||
+      (isModule && !detected.aurora && (attrs.db_cluster_instance_class != null || attrs.cluster_instance_class != null));
     let id = `${type}.${name}`;
-    const idRaw = isCluster ? (attrs.cluster_identifier != null ? attrs.cluster_identifier : attrs.identifier) : attrs.identifier;
+    const idRaw = isModule
+      ? attrs.identifier
+      : isCluster && attrs.cluster_identifier != null
+        ? attrs.cluster_identifier
+        : attrs.identifier;
     const idRes = resolveHcl(idRaw, ctx);
     if (idRes.resolved && idRes.value != null && String(idRes.value).trim() !== '') {
       id = String(idRes.value).trim();
     }
 
-    const classRaw = isCluster
-      ? attrs.db_cluster_instance_class != null
-        ? attrs.db_cluster_instance_class
-        : attrs.instance_class
-      : attrs.instance_class;
-    const classRes = resolveHcl(classRaw, ctx);
-    const instanceClass =
-      classRes.resolved && classRes.value != null ? String(classRes.value).trim() : null;
-    if (lookupVcpu(instanceClass) == null) {
-      warnings.push(
-        `${relPath}:${line}: ${type}.${name} (${id}) has unknown or missing instance class${
-          instanceClass ? ` "${instanceClass}"` : ''
-        }; vCPU count unknown, excluded from totals.`
-      );
+    const classOf = (...keys) => hclString(attrs[keys.find((k) => attrs[k] != null)], ctx);
+    const instanceClass = isCluster
+      ? classOf('db_cluster_instance_class', 'cluster_instance_class', 'instance_class')
+      : classOf('instance_class', 'cluster_instance_class', 'instance_type');
+    if (!detected.aurora && lookupVcpu(instanceClass) == null) {
+      warnings.push(classWarning(`${relPath}:${line}: ${type}.${name} (${id})`, instanceClass));
     }
 
     const multiRes = resolveHcl(attrs.multi_az, ctx);
@@ -1014,8 +1187,10 @@ function scanTerraformFile(relPath, rawText, { explicitRegion }) {
     if (!isCluster && attrs.replicate_source_db != null) role = 'read-replica';
 
     let providerRegion = null;
-    if (attrs.provider != null) {
-      const pRes = resolveHcl(attrs.provider, ctx);
+    const moduleProvider = isModule && String(attrs.providers || '').match(/\baws\s*=\s*(aws(?:\.[A-Za-z0-9_-]+)?)/);
+    const providerRaw = moduleProvider ? moduleProvider[1] : attrs.provider;
+    if (providerRaw != null) {
+      const pRes = resolveHcl(providerRaw, ctx);
       const pStr = pRes.resolved ? String(pRes.value) : '';
       if (pStr.startsWith('aws.')) {
         const alias = pStr.slice(4);
@@ -1036,7 +1211,66 @@ function scanTerraformFile(relPath, rawText, { explicitRegion }) {
       detectedSource: `AWS provider region in ${relPath}`,
     });
 
-    const notes = [];
+    const notes = [...copyNotes];
+    if (detected.inferred) {
+      notes.push('Engine is not a literal in this block; PostgreSQL inferred from the version or parameter group family.');
+    }
+    if (detected.aurora) {
+      let members;
+      if (isModule) {
+        // terraform-aws-modules/rds-aurora uses an instances map, cloudposse/rds-cluster uses cluster_size.
+        const entries = hclMapEntries(attrs.instances, ctx);
+        if (entries && entries.length) {
+          members = entries.map((e) => ({
+            name: e.name,
+            instanceClass: hclString(e.attrs.instance_class, ctx) || instanceClass,
+            notes,
+          }));
+        } else {
+          const size = Number(hclString(attrs.cluster_size, ctx) ?? NaN);
+          const known = Number.isInteger(size) && size > 0;
+          members = [
+            {
+              name: null,
+              instanceClass,
+              copies: known ? Math.min(size, 100) : 1,
+              notes: known ? notes : [...notes, 'Instance count could not be resolved; estimated as a single instance.'],
+            },
+          ];
+        }
+      } else {
+        const refRe = new RegExp(`\\baws_rds_cluster\\.${escapeRegExp(name)}(?![\\w-])`);
+        const literalId = hclString(attrs.cluster_identifier, ctx);
+        members = ctx.clusterInstances
+          .filter(({ attrs: a }) => {
+            const raw = a.cluster_identifier || '';
+            return refRe.test(raw) || (literalId != null && hclString(raw, ctx) === literalId);
+          })
+          .map(({ name: memberName, attrs: a }) => {
+            const c = hclCopies(a, ctx);
+            return {
+              name: memberName,
+              instanceClass: hclString(a.instance_class, ctx),
+              copies: c.copies,
+              notes: [...notes, ...c.notes],
+            };
+          });
+        // Every instance has count = 0: the cluster has no compute to bill.
+        if (members.length && members.every((m) => m.copies === 0)) continue;
+      }
+      for (let copy = 0; copy < copies; copy += 1) {
+        findings.push(
+          ...auroraClusterFindings({
+            id: copies > 1 ? `${id}-${copy + 1}` : id,
+            members,
+            warnings,
+            where: `${relPath}:${line}: ${type}.${name}`,
+            base: { source: 'terraform', file: relPath, line, engineVersion, majorVersion: major, region },
+          })
+        );
+      }
+      continue;
+    }
     if (isCluster) {
       notes.push('Terraform aws_rds_cluster with engine postgres is an RDS Multi-AZ DB cluster; billed as 3 DB instances.');
     }
@@ -1068,6 +1302,7 @@ function scanTerraformFile(relPath, rawText, { explicitRegion }) {
     warnings,
     scannedPostgres: findings.length + supported,
     supported,
+    localModuleDirs,
   };
 }
 
@@ -1104,6 +1339,58 @@ function detectCdkRegionHint(src) {
   return found;
 }
 
+function cdkInstanceClass(body) {
+  let instanceClass = null;
+  const ofm = body.match(
+    /InstanceType\.of\(\s*[^,()]*?InstanceClass\.([A-Za-z0-9_]+)\s*,\s*[^,()]*?InstanceSize\.([A-Za-z0-9_]+)\s*\)/
+  );
+  if (ofm) {
+    instanceClass = `db.${ofm[1].toLowerCase()}.${cdkSizeToSize(ofm[2])}`;
+  } else {
+    let cstr = body.match(/(?:new\s+)?(?:ec2\.)?InstanceType\(\s*['"]([^'"]+)['"]\s*\)/);
+    if (!cstr) cstr = body.match(/\binstance_?[Tt]ype\s*[:=]\s*['"]([^'"]+)['"]/);
+    if (cstr) instanceClass = normalizeInstanceClassString(cstr[1]);
+  }
+  return instanceClass;
+}
+
+// Aurora cluster instances: writer/readers (ClusterInstance.*) or the deprecated
+// instances + instanceProps pair. CDK defaults: 2 instances, db.t3.medium.
+function cdkClusterMembers(body, constructType) {
+  if (constructType === 'ServerlessCluster') {
+    return [{ name: null, instanceClass: null, notes: ['Aurora Serverless v1 cluster; capacity is not a fixed vCPU count.'] }];
+  }
+  const classOf = (text) => cdkInstanceClass(text) || (/instance_?type\b/i.test(text) ? null : 'db.t3.medium');
+  const members = [];
+  const re = /\bClusterInstance\.(provisioned|serverless_?v2)\s*\(/gi;
+  let m;
+  while ((m = re.exec(body))) {
+    const open = m.index + m[0].length - 1;
+    const close = findMatching(body, open);
+    if (close === -1) continue;
+    const args = body.slice(open + 1, close);
+    const name = args.match(/^\s*['"]([^'"]+)['"]/);
+    members.push({
+      name: name ? name[1] : `instance-${members.length + 1}`,
+      instanceClass: /^serverless/i.test(m[1]) ? 'db.serverless' : classOf(args),
+    });
+  }
+  if (members.length) return members;
+  if (/\bwriter\s*[:=,]/.test(body)) {
+    return [{ name: null, instanceClass: null, notes: ['Cluster instances are not literals in this construct.'] }];
+  }
+  const count = body.match(/\binstances\s*[:=]\s*([^,\s})]+)/);
+  const literal = count && /^\d+$/.test(count[1]);
+  return [
+    {
+      name: null,
+      instanceClass: classOf(body),
+      copies: literal ? Math.min(Number(count[1]), 100) : 2,
+      notes: count && !literal ? ['Instance count is not a literal; estimated as 2 instances (CDK default).'] : [],
+    },
+  ];
+}
+
 function scanCdkFile(relPath, rawText, { explicitRegion }) {
   const lang = relPath.toLowerCase().endsWith('.py') ? 'python' : 'ts';
   const text = stripComments(rawText, lang);
@@ -1113,32 +1400,34 @@ function scanCdkFile(relPath, rawText, { explicitRegion }) {
   const regionHint = detectCdkRegionHint(text);
 
   const versionAliases = new Map();
-  const verAliasRe = /(?:const\s+|let\s+|var\s+)?([A-Za-z_$][\w$]*)\s*=\s*(?:[A-Za-z_$][\w$]*\.)?PostgresEngineVersion\.VER_(\d+)(?:_(\d+))?/g;
+  const verAliasRe = /(?:const\s+|let\s+|var\s+)?([A-Za-z_$][\w$]*)\s*=\s*(?:[A-Za-z_$][\w$]*\.)?(Aurora)?PostgresEngineVersion\.VER_(\d+)(?:_(\d+))?/g;
   let am;
   while ((am = verAliasRe.exec(text))) {
     versionAliases.set(am[1], {
       name: am[1],
-      major: Number(am[2]),
-      minor: am[3] != null ? Number(am[3]) : null,
+      aurora: Boolean(am[2]),
+      major: Number(am[3]),
+      minor: am[4] != null ? Number(am[4]) : null,
       index: am.index,
       end: am.index + am[0].length,
     });
   }
 
   const engineAliases = new Map();
-  const engineAliasRe = /(?:const\s+|let\s+|var\s+)?([A-Za-z_$][\w$]*)\s*=\s*(?:[A-Za-z_$][\w$]*\.)?DatabaseInstanceEngine\.postgres\s*\(/g;
+  const engineAliasRe = /(?:const\s+|let\s+|var\s+)?([A-Za-z_$][\w$]*)\s*=\s*(?:[A-Za-z_$][\w$]*\.)?(?:DatabaseInstanceEngine\.postgres|DatabaseClusterEngine\.aurora_?[pP]ostgres)\s*\(/g;
   while ((am = engineAliasRe.exec(text))) {
     const open = am.index + am[0].length - 1;
     const close = findMatching(text, open);
     if (close === -1) continue;
     const inner = text.slice(open + 1, close);
-    const vm = inner.match(/(?<![\w$])PostgresEngineVersion\.VER_(\d+)(?:_(\d+))?/);
+    const vm = inner.match(/(?<![\w$])(Aurora)?PostgresEngineVersion\.VER_(\d+)(?:_(\d+))?/);
     let info = null;
     let versionAliasName = null;
     if (vm) {
       const aliasInfo = {
-        major: Number(vm[1]),
-        minor: vm[2] != null ? Number(vm[2]) : null,
+        aurora: Boolean(vm[1]),
+        major: Number(vm[2]),
+        minor: vm[3] != null ? Number(vm[3]) : null,
       };
       info = aliasInfo;
     } else {
@@ -1159,8 +1448,8 @@ function scanCdkFile(relPath, rawText, { explicitRegion }) {
 
   const constructRe =
     lang === 'ts'
-      ? /\bnew\s+(?:[A-Za-z_$][\w$]*\.)*(DatabaseInstance(?:ReadReplica|FromSnapshot)?)\s*\(/g
-      : /\b(?:[A-Za-z_][\w]*\.)*(DatabaseInstance(?:ReadReplica|FromSnapshot)?)\s*\(/g;
+      ? /\bnew\s+(?:[A-Za-z_$][\w$]*\.)*(DatabaseInstance(?:ReadReplica|FromSnapshot)?|DatabaseCluster(?:FromSnapshot)?|ServerlessCluster)\s*\(/g
+      : /\b(?:[A-Za-z_][\w]*\.)*(DatabaseInstance(?:ReadReplica|FromSnapshot)?|DatabaseCluster(?:FromSnapshot)?|ServerlessCluster)\s*\(/g;
 
   const spans = [];
   const consumedVersionAliases = new Set();
@@ -1181,9 +1470,9 @@ function scanCdkFile(relPath, rawText, { explicitRegion }) {
     const id = idMatch ? idMatch[1] : `${constructType}-${line}`;
 
     let versionInfo = null;
-    const vm = body.match(/(?<![\w$])PostgresEngineVersion\.VER_(\d+)(?:_(\d+))?/);
+    const vm = body.match(/(?<![\w$])(Aurora)?PostgresEngineVersion\.VER_(\d+)(?:_(\d+))?/);
     if (vm) {
-      versionInfo = { major: Number(vm[1]), minor: vm[2] != null ? Number(vm[2]) : null };
+      versionInfo = { aurora: Boolean(vm[1]), major: Number(vm[2]), minor: vm[3] != null ? Number(vm[3]) : null };
     }
     if (!versionInfo) {
       const vref = body.match(/\bversion\s*[:=]\s*([A-Za-z_$][\w$]*)/);
@@ -1211,7 +1500,7 @@ function scanCdkFile(relPath, rawText, { explicitRegion }) {
     }
 
     const hasPgEngine =
-      /DatabaseInstanceEngine\.postgres\b|Engine\.postgres\b|engine\s*[:=]\s*['"]postgres(?:ql)?['"]/i.test(body);
+      /DatabaseInstanceEngine\.postgres\b|DatabaseClusterEngine\.aurora_?postgres|Engine\.postgres\b|engine\s*[:=]\s*['"]postgres(?:ql)?['"]/i.test(body);
 
     if (!versionInfo) {
       if (hasPgEngine) {
@@ -1229,18 +1518,24 @@ function scanCdkFile(relPath, rawText, { explicitRegion }) {
       continue;
     }
 
-    let instanceClass = null;
-    const ofm = body.match(
-      /InstanceType\.of\(\s*[^,()]*?InstanceClass\.([A-Za-z0-9_]+)\s*,\s*[^,()]*?InstanceSize\.([A-Za-z0-9_]+)\s*\)/
-    );
-    if (ofm) {
-      instanceClass = `db.${ofm[1].toLowerCase()}.${cdkSizeToSize(ofm[2])}`;
-    } else {
-      let cstr = body.match(/(?:new\s+)?(?:ec2\.)?InstanceType\(\s*['"]([^'"]+)['"]\s*\)/);
-      if (!cstr) cstr = body.match(/\binstance_?[Tt]ype\s*[:=]\s*['"]([^'"]+)['"]/);
-      if (cstr) instanceClass = normalizeInstanceClassString(cstr[1]);
+    const instanceClass = cdkInstanceClass(body);
+    if (constructType !== 'DatabaseInstance' && versionInfo.aurora) {
+      const region = resolveRegion({
+        explicitRegion,
+        detectedRegion: regionHint,
+        detectedSource: `CDK region hint in ${relPath}`,
+      });
+      findings.push(
+        ...auroraClusterFindings({
+          id,
+          members: cdkClusterMembers(body, constructType),
+          warnings,
+          where: `${relPath}:${line}: CDK ${constructType} "${id}"`,
+          base: { source: 'cdk', file: relPath, line, engineVersion, majorVersion: major, region },
+        })
+      );
+      continue;
     }
-
     if (lookupVcpu(instanceClass) == null) {
       warnings.push(
         `${relPath}:${line}: CDK ${constructType} "${id}" has unknown or missing instance type${
@@ -1276,7 +1571,7 @@ function scanCdkFile(relPath, rawText, { explicitRegion }) {
     );
   }
 
-  const standaloneRe = /(?<![\w$])PostgresEngineVersion\.VER_(\d+)(?:_(\d+))?/g;
+  const standaloneRe = /(?<![\w$])(Aurora)?PostgresEngineVersion\.VER_(\d+)(?:_(\d+))?/g;
   let sm;
   while ((sm = standaloneRe.exec(text))) {
     const index = sm.index;
@@ -1292,8 +1587,10 @@ function scanCdkFile(relPath, rawText, { explicitRegion }) {
     }
     if (consumedAlias) continue;
 
-    const major = Number(sm[1]);
-    const minor = sm[2] != null ? Number(sm[2]) : null;
+    const aurora = Boolean(sm[1]);
+    const constructName = aurora ? 'DatabaseCluster' : 'DatabaseInstance';
+    const major = Number(sm[2]);
+    const minor = sm[3] != null ? Number(sm[3]) : null;
     const line = lineAt(rawText, index);
     if (major >= 15) {
       supported += 1;
@@ -1306,7 +1603,7 @@ function scanCdkFile(relPath, rawText, { explicitRegion }) {
     });
     const versionLabel = minor != null ? `${major}.${minor}` : String(major);
     warnings.push(
-      `${relPath}:${line}: PostgresEngineVersion.VER_${major}${minor != null ? `_${minor}` : ''} is outside a DatabaseInstance construct; instance class and Multi-AZ mode are unknown.`
+      `${relPath}:${line}: ${aurora ? 'Aurora' : ''}PostgresEngineVersion.VER_${major}${minor != null ? `_${minor}` : ''} is outside a ${constructName} construct; instance class and Multi-AZ mode are unknown.`
     );
     findings.push(
       createFinding({
@@ -1314,7 +1611,7 @@ function scanCdkFile(relPath, rawText, { explicitRegion }) {
         id: `cdk-pg${major}-ref-line-${line}`,
         file: relPath,
         line,
-        engine: 'postgres',
+        engine: aurora ? 'aurora-postgresql' : 'postgres',
         engineVersion: versionLabel,
         majorVersion: major,
         instanceClass: null,
@@ -1322,7 +1619,7 @@ function scanCdkFile(relPath, rawText, { explicitRegion }) {
         role: 'primary',
         region,
         notes: [
-          'Version constant found outside a DatabaseInstance construct; instance class and Multi-AZ mode are unknown.',
+          `Version constant found outside a ${constructName} construct; instance class and Multi-AZ mode are unknown.`,
         ],
       })
     );
@@ -1440,6 +1737,7 @@ function scanCloudFormationYaml(relPath, rawText, { explicitRegion }) {
   for (const block of blocks) {
     let type = null;
     const props = {};
+    block.props = props;
     for (const line of block.lines) {
       const tm = line.match(/^\s*Type\s*:\s*(.*?)\s*$/);
       if (tm && type == null) {
@@ -1452,11 +1750,26 @@ function scanCloudFormationYaml(relPath, rawText, { explicitRegion }) {
         props[pm[1]] = pm[2];
       }
     }
+    block.type = type;
+    const ref = block.lines
+      .join('\n')
+      .match(/\bDBClusterIdentifier['"]?\s*:\s*(?:!Ref\s+|\{?\s*['"]?Ref['"]?\s*:\s*)['"]?([A-Za-z0-9]+)/);
+    const literalRef = parseYamlScalar(props.DBClusterIdentifier, parameters);
+    block.clusterRef = ref ? ref[1] : literalRef != null ? String(literalRef) : null;
+  }
+
+  for (const block of blocks) {
+    const { type, props } = block;
     if (type !== 'AWS::RDS::DBInstance' && type !== 'AWS::RDS::DBCluster') continue;
     const isCluster = type === 'AWS::RDS::DBCluster';
 
     const engineVal = parseYamlScalar(props.Engine, parameters);
-    if (!isPostgresEngine(engineVal)) continue;
+    const isAurora = isAuroraPostgresEngine(engineVal);
+    if (!isPostgresEngine(engineVal) && !isAurora) continue;
+    const sameCluster = (b) =>
+      block.clusterRef != null && (b.id === block.clusterRef || b.clusterRef === block.clusterRef);
+    // Aurora instances are reported through their cluster, which owns the version.
+    if (isAurora && !isCluster && blocks.some((b) => b.type === 'AWS::RDS::DBCluster' && sameCluster(b))) continue;
 
     const versionVal = parseYamlScalar(props.EngineVersion, parameters);
     if (versionVal == null) {
@@ -1483,19 +1796,49 @@ function scanCloudFormationYaml(relPath, rawText, { explicitRegion }) {
         ? props.DBClusterInstanceClass
         : props.DBInstanceClass
       : props.DBInstanceClass;
+    if (isAurora && isCluster) {
+      const ownId = parseYamlScalar(props.DBClusterIdentifier, parameters);
+      findings.push(
+        ...auroraClusterFindings({
+          id: ownId != null && String(ownId).trim() !== '' ? String(ownId).trim() : block.id,
+          members: blocks
+            .filter(
+              (b) =>
+                b.type === 'AWS::RDS::DBInstance' &&
+                b.clusterRef != null &&
+                (b.clusterRef === block.id || b.clusterRef === block.clusterRef)
+            )
+            .map((b) => {
+              const cls = parseYamlScalar(b.props.DBInstanceClass, parameters);
+              return { name: b.id, instanceClass: cls != null ? String(cls).trim() : null };
+            }),
+          warnings,
+          where: `${relPath}:${block.startLine}: CloudFormation resource ${block.id}`,
+          base: {
+            source: 'cloudformation',
+            file: relPath,
+            line: block.startLine,
+            engineVersion,
+            majorVersion: major,
+            region: resolveRegion({ explicitRegion }),
+          },
+        })
+      );
+      continue;
+    }
     const classVal = parseYamlScalar(classRaw, parameters);
     const instanceClass = classVal != null ? String(classVal).trim() : null;
     if (lookupVcpu(instanceClass) == null) {
-      warnings.push(
-        `${relPath}:${block.startLine}: CloudFormation resource ${block.id} has unknown or missing DBInstanceClass${
-          instanceClass ? ` "${instanceClass}"` : ''
-        }; vCPU count unknown, excluded from totals.`
-      );
+      warnings.push(classWarning(`${relPath}:${block.startLine}: CloudFormation resource ${block.id}`, instanceClass, 'DBInstanceClass'));
     }
 
     const multiVal = parseYamlScalar(props.MultiAZ, parameters);
     const multiAz = isCluster ? true : multiVal === true || String(multiVal).toLowerCase() === 'true';
-    const role = !isCluster && props.SourceDBInstanceIdentifier != null ? 'read-replica' : 'primary';
+    const role = isAurora
+      ? 'cluster-instance'
+      : !isCluster && props.SourceDBInstanceIdentifier != null
+        ? 'read-replica'
+        : 'primary';
 
     const idRaw = isCluster
       ? props.DBClusterIdentifier != null
@@ -1520,7 +1863,7 @@ function scanCloudFormationYaml(relPath, rawText, { explicitRegion }) {
         id,
         file: relPath,
         line: block.startLine,
-        engine: 'postgres',
+        engine: isAurora ? 'aurora-postgresql' : 'postgres',
         engineVersion,
         majorVersion: major,
         instanceClass,
@@ -1592,7 +1935,15 @@ function scanCloudFormationJson(relPath, rawText, { explicitRegion }) {
     }
   }
 
-  for (const [logicalId, resource] of Object.entries(parsed.Resources)) {
+  const clusterRefOf = (resource) => {
+    const raw = resource && resource.Properties && resource.Properties.DBClusterIdentifier;
+    if (raw && typeof raw === 'object' && typeof raw.Ref === 'string') return raw.Ref;
+    return raw != null ? resolveCfnJsonValue(raw, parameters) : null;
+  };
+  const resources = Object.entries(parsed.Resources);
+  const ofType = (type) => resources.filter(([, r]) => r && typeof r === 'object' && r.Type === type);
+
+  for (const [logicalId, resource] of resources) {
     if (!resource || typeof resource !== 'object') continue;
     const type = resource.Type;
     if (type !== 'AWS::RDS::DBInstance' && type !== 'AWS::RDS::DBCluster') continue;
@@ -1603,7 +1954,18 @@ function scanCloudFormationJson(relPath, rawText, { explicitRegion }) {
         : {};
 
     const engineVal = resolveCfnJsonValue(props.Engine, parameters);
-    if (!isPostgresEngine(engineVal)) continue;
+    const isAurora = isAuroraPostgresEngine(engineVal);
+    if (!isPostgresEngine(engineVal) && !isAurora) continue;
+    const ownRef = clusterRefOf(resource);
+    // Aurora instances are reported through their cluster, which owns the version.
+    if (
+      isAurora &&
+      !isCluster &&
+      ownRef != null &&
+      ofType('AWS::RDS::DBCluster').some(([id, r]) => id === ownRef || clusterRefOf(r) === ownRef)
+    ) {
+      continue;
+    }
 
     const versionVal = resolveCfnJsonValue(props.EngineVersion, parameters);
     if (versionVal == null) {
@@ -1633,19 +1995,47 @@ function scanCloudFormationJson(relPath, rawText, { explicitRegion }) {
         ? props.DBClusterInstanceClass
         : props.DBInstanceClass
       : props.DBInstanceClass;
+    if (isAurora && isCluster) {
+      const ownId = resolveCfnJsonValue(props.DBClusterIdentifier, parameters);
+      findings.push(
+        ...auroraClusterFindings({
+          id: ownId != null && String(ownId).trim() !== '' ? String(ownId).trim() : logicalId,
+          members: ofType('AWS::RDS::DBInstance')
+            .filter(([, r]) => {
+              const ref = clusterRefOf(r);
+              return ref != null && (ref === logicalId || ref === ownRef);
+            })
+            .map(([id, r]) => {
+              const cls = resolveCfnJsonValue(r.Properties.DBInstanceClass, parameters);
+              return { name: id, instanceClass: cls != null ? String(cls).trim() : null };
+            }),
+          warnings,
+          where: `${relPath}:${line}: CloudFormation resource ${logicalId}`,
+          base: {
+            source: 'cloudformation',
+            file: relPath,
+            line,
+            engineVersion,
+            majorVersion: major,
+            region: resolveRegion({ explicitRegion }),
+          },
+        })
+      );
+      continue;
+    }
     const classVal = resolveCfnJsonValue(classRaw, parameters);
     const instanceClass = classVal != null ? String(classVal).trim() : null;
     if (lookupVcpu(instanceClass) == null) {
-      warnings.push(
-        `${relPath}:${line}: CloudFormation resource ${logicalId} has unknown or missing DBInstanceClass${
-          instanceClass ? ` "${instanceClass}"` : ''
-        }; vCPU count unknown, excluded from totals.`
-      );
+      warnings.push(classWarning(`${relPath}:${line}: CloudFormation resource ${logicalId}`, instanceClass, 'DBInstanceClass'));
     }
 
     const multiVal = resolveCfnJsonValue(props.MultiAZ, parameters);
     const multiAz = isCluster ? true : multiVal === true || String(multiVal).toLowerCase() === 'true';
-    const role = !isCluster && props.SourceDBInstanceIdentifier != null ? 'read-replica' : 'primary';
+    const role = isAurora
+      ? 'cluster-instance'
+      : !isCluster && props.SourceDBInstanceIdentifier != null
+        ? 'read-replica'
+        : 'primary';
 
     const idRaw = isCluster
       ? props.DBClusterIdentifier != null
@@ -1669,7 +2059,7 @@ function scanCloudFormationJson(relPath, rawText, { explicitRegion }) {
         id,
         file: relPath,
         line,
-        engine: 'postgres',
+        engine: isAurora ? 'aurora-postgresql' : 'postgres',
         engineVersion,
         majorVersion: major,
         instanceClass,
@@ -1774,6 +2164,7 @@ function auditRepo(repoArg, { explicitRegion }) {
   let scannedPostgres = 0;
   const byKind = { terraform: 0, cdk: 0, cloudformation: 0 };
 
+  const loaded = [];
   for (const file of files) {
     let text;
     try {
@@ -1789,10 +2180,33 @@ function auditRepo(repoArg, { explicitRegion }) {
     }
     byKind[file.kind] += 1;
     const rel = path.relative(root, file.path).split(path.sep).join('/');
+    loaded.push({ rel, text, kind: file.kind });
+  }
+
+  const tfDirs = new Map();
+  for (const { rel, text, kind } of loaded) {
+    if (kind !== 'terraform') continue;
+    const dir = path.posix.dirname(rel);
+    if (!tfDirs.has(dir)) tfDirs.set(dir, []);
+    tfDirs.get(dir).push(text);
+  }
+  for (const [dir, texts] of tfDirs) tfDirs.set(dir, buildTerraformContext(texts));
+  const contextFor = (rel) => tfDirs.get(path.posix.dirname(rel));
+  // First pass only collects local modules whose callers already set the version.
+  const overriddenDirs = new Set();
+  for (const { rel, text, kind } of loaded) {
+    if (kind !== 'terraform') continue;
+    const { localModuleDirs } = scanTerraformFile(rel, text, { explicitRegion, context: contextFor(rel), tfDirs });
+    for (const dir of localModuleDirs) overriddenDirs.add(dir);
+  }
+
+  for (const { rel, text, kind } of loaded) {
     let result;
     try {
-      if (file.kind === 'terraform') result = scanTerraformFile(rel, text, { explicitRegion });
-      else if (file.kind === 'cdk') result = scanCdkFile(rel, text, { explicitRegion });
+      if (kind === 'terraform') {
+        result = scanTerraformFile(rel, text, { explicitRegion, context: contextFor(rel), overriddenDirs, tfDirs });
+      }
+      else if (kind === 'cdk') result = scanCdkFile(rel, text, { explicitRegion });
       else result = scanCloudFormationFile(rel, text, { explicitRegion });
     } catch (err) {
       if (err instanceof UsageError) throw err;
@@ -1834,6 +2248,11 @@ function auditRepo(repoArg, { explicitRegion }) {
 // Report renderers
 // ---------------------------------------------------------------------------
 
+// PostgreSQL was seen but its version could not be read, so "clean" would be a guess.
+function isInconclusive(result) {
+  return !result.summary.exposureFound && result.warnings.some((w) => w.endsWith('; skipped.'));
+}
+
 function renderTerminal(result) {
   const lines = [];
   const s = result.summary;
@@ -1856,7 +2275,11 @@ function renderTerminal(result) {
   lines.push('');
 
   if (!s.exposureFound) {
-    lines.push('CLEAN: no PostgreSQL 11-14 Extended Support surcharge exposure found.');
+    lines.push(
+      isInconclusive(result)
+        ? 'INCONCLUSIVE: no exposure confirmed, but some PostgreSQL resources could not be checked. See warnings.'
+        : 'CLEAN: no PostgreSQL 11-14 Extended Support surcharge exposure found.'
+    );
   } else {
     lines.push(
       `EXPOSURE FOUND: ${s.exposedInstances} PostgreSQL 11-14 instance(s) will incur RDS Extended Support charges if not upgraded.`
@@ -1882,7 +2305,7 @@ function renderTerminal(result) {
       const vcpuLabel =
         f.billableVcpus == null ? 'vCPU unknown' : `${fmtInt(f.billableVcpus)} billable vCPU`;
       lines.push(
-        `  - [${f.source}] ${f.id} | PostgreSQL ${f.engineVersion} | ${classLabel} | ${billingLabel(f)} | ${vcpuLabel} | ${f.region}`
+        `  - [${f.source}] ${f.id} | ${engineLabel(f)} ${f.engineVersion} | ${classLabel} | ${billingLabel(f)} | ${vcpuLabel} | ${f.region}`
       );
       if (f.billableVcpus != null) {
         lines.push(
@@ -1899,7 +2322,7 @@ function renderTerminal(result) {
     lines.push(`Warnings (${result.warnings.length}):`);
     for (const w of result.warnings) lines.push(`  - ${w}`);
   }
-  if (s.exposureFound) lines.push('', 'Exit Kit for this surcharge (agent SKILL.md + upgrade runbook, EUR 59 solo / EUR 99 team): https://ackly.app/rds/'); // fix-kit-footer
+  if (s.exposureFound) lines.push('', 'Exit Kit for this surcharge (agent SKILL.md + upgrade runbook, EUR 59 solo / EUR 99 team): https://ackly.app/rds/#kit');
 
   return `${lines.join('\n')}\n`;
 }
@@ -1934,6 +2357,10 @@ function renderMarkdown(result) {
     lines.push(
       `No exposure found. Scanned ${s.scannedInstances} PostgreSQL instance(s); ${s.supportedInstances} are on PostgreSQL 15 or newer and none are on PostgreSQL 11-14.`
     );
+    if (isInconclusive(result)) {
+      lines.push('');
+      lines.push('Inconclusive: some PostgreSQL resources could not be checked. See warnings.');
+    }
   }
   lines.push('');
 
@@ -1963,7 +2390,7 @@ function renderMarkdown(result) {
       const location = f.file ? `${f.file}${f.line != null ? `:${f.line}` : ''}` : '';
       const src = location ? `${f.source} (${location})` : f.source;
       lines.push(
-        `| ${mdCell(f.id)} | ${mdCell(src)} | PostgreSQL ${mdCell(f.engineVersion)} | ${mdCell(
+        `| ${mdCell(f.id)} | ${mdCell(src)} | ${engineLabel(f)} ${mdCell(f.engineVersion)} | ${mdCell(
           f.instanceClass || 'unknown'
         )} | ${mdCell(billingLabel(f))} | ${mdCell(f.region)} | ${
           f.billableVcpus == null ? 'unknown' : fmtInt(f.billableVcpus)
@@ -2004,6 +2431,8 @@ function renderMarkdown(result) {
   lines.push('');
   lines.push('| Billing rule | Treatment |');
   lines.push('| --- | --- |');
+  lines.push('| Aurora PostgreSQL instance | 1x instance vCPU count per cluster instance, same vCPU rates |');
+  lines.push('| Aurora Serverless v2 | Billed per ACU-hour consumed, excluded from totals |');
   lines.push('| Single-AZ primary | 1x instance vCPU count |');
   lines.push('| Multi-AZ primary | 2x instance vCPU count (primary plus standby) |');
   lines.push('| Read replica | 1x instance vCPU count per replica |');
@@ -2026,6 +2455,8 @@ function renderMarkdown(result) {
       )} | ${fmtDate(c.year3Starts)} | ${fmtDate(c.extendedSupportEnds)} |`
     );
   }
+  lines.push('');
+  lines.push('The same dates apply to Aurora PostgreSQL 11-14.');
   lines.push('');
   lines.push('PostgreSQL 15 and newer are outside the scope of this audit and exit with code 0.');
   lines.push('');

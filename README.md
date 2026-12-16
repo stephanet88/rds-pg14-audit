@@ -1,6 +1,6 @@
 # rds-pg14-audit
 
-Zero-dependency Node.js CLI that estimates the AWS RDS PostgreSQL Extended Support surcharge for PostgreSQL 11, 12, 13 and 14 instances. It accepts an AWS CLI `aws rds describe-db-instances` JSON file or stdin, or scans a Terraform, AWS CDK or CloudFormation repository. Output is a terminal summary, a Markdown report for finance or JSON.
+Zero-dependency Node.js CLI that estimates the AWS RDS PostgreSQL Extended Support surcharge for RDS and Aurora PostgreSQL 11, 12, 13 and 14 instances. It accepts an AWS CLI `aws rds describe-db-instances` JSON file or stdin, or scans a Terraform, AWS CDK or CloudFormation repository. Output is a terminal summary, a Markdown report for finance or JSON.
 
 Everything runs locally. The CLI makes no network calls, needs no AWS credentials and never edits the repo it scans. Requires Node.js 20 or newer.
 
@@ -26,7 +26,7 @@ node rds-pg14-audit/cli.js --repo ./infra --region us-east-1
 ## Example output
 
 ```text
-rds-pg14-audit v1.0.0
+rds-pg14-audit v1.1.0
 Source: IaC repo (./infra)
 Scanned files: 1 (1 Terraform, 0 CDK, 0 CloudFormation)
 Region(s): us-east-1
@@ -93,18 +93,21 @@ Exit codes:
 
 | Source | Detection |
 | --- | --- |
-| AWS CLI JSON | `DBInstances` array or raw array of instance objects with `Engine: postgres`. Detects Multi-AZ from `MultiAZ`, read replicas from `ReadReplicaSourceDBInstanceIdentifier` or another instance's `ReadReplicaDBInstanceIdentifiers`, and region from `--region`, `AvailabilityZone`, `AWS_REGION` or `AWS_DEFAULT_REGION`. |
-| Terraform | `aws_db_instance` and `aws_rds_cluster` resources with `engine = "postgres"`. Resolves `variable` defaults and `locals` for `engine_version`, `instance_class`, `multi_az` and provider `region`. Read replicas use `replicate_source_db`. `aws_rds_cluster` with engine `postgres` is treated as an RDS Multi-AZ DB cluster and billed as 3 instances. |
-| AWS CDK | TypeScript and Python `DatabaseInstance`, `DatabaseInstanceReadReplica` and `DatabaseInstanceFromSnapshot` constructs. Reads `PostgresEngineVersion.VER_<major>` and `VER_<major>_<minor>`, `InstanceType.of(...)`, string `InstanceType(...)`, `multiAz` / `multi_az`, and `const` aliases for the engine version. A `VER_*` constant outside a construct is still reported, with a warning that the instance class is unknown. |
-| CloudFormation | YAML and JSON templates with `AWS::RDS::DBInstance` (and `AWS::RDS::DBCluster` with `Engine: postgres`, billed as 3 instances). Resolves `!Ref` and `Ref` parameters from `Parameters.*.Default`. Detects `MultiAZ` and `SourceDBInstanceIdentifier`. |
+| AWS CLI JSON | `DBInstances` array or raw array of instance objects with `Engine: postgres` or `aurora-postgresql`. Detects Multi-AZ from `MultiAZ`, read replicas from `ReadReplicaSourceDBInstanceIdentifier` or another instance's `ReadReplicaDBInstanceIdentifiers`, and region from `--region`, `AvailabilityZone`, `AWS_REGION` or `AWS_DEFAULT_REGION`. |
+| Terraform resources | `aws_db_instance` and `aws_rds_cluster` with `engine = "postgres"` or `"aurora-postgresql"`. Aurora clusters are billed per linked `aws_rds_cluster_instance`. `aws_rds_cluster` with engine `postgres` is an RDS Multi-AZ DB cluster and billed as 3 instances. Read replicas use `replicate_source_db`. |
+| Terraform modules | `module` blocks that set a PostgreSQL engine, including `terraform-aws-modules/rds/aws`, `terraform-aws-modules/rds-aurora/aws`, `cloudposse/rds-cluster/aws` and in-house wrappers. The version comes from `engine_version`, `major_engine_version` or the parameter group `family`. Aurora modules are billed per entry in `instances` (or `cluster_size`). |
+| AWS CDK | TypeScript and Python `DatabaseInstance`, `DatabaseInstanceReadReplica`, `DatabaseInstanceFromSnapshot`, `DatabaseCluster` and `DatabaseClusterFromSnapshot` constructs. Reads `PostgresEngineVersion.VER_*` and `AuroraPostgresEngineVersion.VER_*`, `InstanceType.of(...)`, string `InstanceType(...)`, `multiAz` / `multi_az`, `writer` / `readers`, `instances`, and `const` aliases for the engine version. A `VER_*` constant outside a construct is still reported, with a warning that the instance class is unknown. |
+| CloudFormation | YAML and JSON templates with `AWS::RDS::DBInstance` and `AWS::RDS::DBCluster`. Aurora clusters are billed per `AWS::RDS::DBInstance` that references them. `Engine: postgres` clusters are billed as 3 instances. Resolves `!Ref` and `Ref` parameters from `Parameters.*.Default`. Detects `MultiAZ` and `SourceDBInstanceIdentifier`. |
+
+Terraform `variable` defaults, `locals`, `aws_rds_engine_version` data sources and the provider `region` are resolved across all `.tf` files in the same directory.
 
 Skipped directories: `node_modules`, `.git`, `.terraform`, `.terragrunt-cache`, `dist`, `build`, `out`, `coverage`, `cdk.out`, `.cdk.staging`, `__pycache__`, `.venv`, `venv`, `.next`, `.turbo`, `.cache`.
 
-Aurora PostgreSQL (`aurora-postgresql`) is skipped. PostgreSQL 15 and newer are counted as supported and exit 0.
+PostgreSQL 15 and newer are counted as supported and exit 0. If a PostgreSQL resource is found but its version cannot be read, the terminal output says `INCONCLUSIVE` instead of `CLEAN` and lists the resource under warnings.
 
 ## Pricing model
 
-All rates are USD per billable vCPU-hour. Year 3 is exactly 2x the Year 1-2 rate. Reserved Instance and Savings Plan discounts do not apply to RDS Extended Support.
+All rates are USD per billable vCPU-hour. Year 3 is exactly 2x the Year 1-2 rate. Reserved Instance and Savings Plan discounts do not apply to RDS Extended Support. Provisioned Aurora PostgreSQL uses the same rates.
 
 | Region | Name | Years 1-2 | Year 3 |
 | --- | --- | ---: | ---: |
@@ -113,16 +116,26 @@ All rates are USD per billable vCPU-hour. Year 3 is exactly 2x the Year 1-2 rate
 | `eu-west-1` | Europe (Ireland) | $0.112 | $0.224 |
 | `eu-central-1` | Europe (Frankfurt) | $0.122 | $0.244 |
 
+Aurora Serverless v2 is billed per ACU-hour consumed, not per vCPU. The CLI reports these instances and the rate but leaves them out of the totals, because the cost depends on usage:
+
+| Region | Years 1-2, per ACU-hour | Year 3, per ACU-hour |
+| --- | ---: | ---: |
+| `us-east-1` | $0.085 | $0.170 |
+| `us-west-2` | $0.085 | $0.170 |
+| `eu-west-1` | $0.095 | $0.190 |
+| `eu-central-1` | $0.104 | $0.207 |
+
 Billing rules:
 
 - Single-AZ primary: 1x instance vCPU count.
 - Multi-AZ primary: 2x instance vCPU count, primary plus standby.
 - Read replica: 1x instance vCPU count per replica row, plus a second copy if the replica itself is Multi-AZ.
 - Multi-AZ DB cluster: 3x instance vCPU count, writer plus two standbys.
+- Aurora instance: 1x instance vCPU count per cluster instance, writer and readers alike.
 - Month is 730 hours, year is 8,760 hours.
 - Three-year total is 24 months at the Year 1-2 rate plus 12 months at the Year 3 rate.
 
-Extended Support calendar:
+Extended Support calendar, the same for RDS and Aurora PostgreSQL:
 
 | Version | Standard support ends | Charges start | Year 3 rate starts | Extended Support ends |
 | --- | --- | --- | --- | --- |
@@ -206,6 +219,8 @@ Rates are in USD per billable vCPU-hour. Reserved Instance and Savings Plan disc
 
 | Billing rule | Treatment |
 | --- | --- |
+| Aurora PostgreSQL instance | 1x instance vCPU count per cluster instance, same vCPU rates |
+| Aurora Serverless v2 | Billed per ACU-hour consumed, excluded from totals |
 | Single-AZ primary | 1x instance vCPU count |
 | Multi-AZ primary | 2x instance vCPU count (primary plus standby) |
 | Read replica | 1x instance vCPU count per replica |
@@ -222,6 +237,8 @@ Rates are in USD per billable vCPU-hour. Reserved Instance and Savings Plan disc
 | PostgreSQL 12 | 28 Feb 2025 | 1 Mar 2025 | 1 Mar 2027 | 29 Feb 2028 |
 | PostgreSQL 13 | 28 Feb 2026 | 1 Mar 2026 | 1 Mar 2028 | 28 Feb 2029 |
 | PostgreSQL 14 | 28 Feb 2027 | 1 Mar 2027 | 1 Mar 2029 | 28 Feb 2030 |
+
+The same dates apply to Aurora PostgreSQL 11-14.
 
 PostgreSQL 15 and newer are outside the scope of this audit and exit with code 0.
 
@@ -269,11 +286,11 @@ Details, a free calculator and free read-only preflight SQL: https://ackly.app/r
 npm test
 ```
 
-`test.js` uses only Node.js built-ins. Coverage includes the vCPU table, regional rate table, Year 1-2 versus Year 3 math, Multi-AZ and read replica billing, PG12/PG13 calendars, clean PG16/PG17 inputs, Terraform, TypeScript CDK, Python CDK, CloudFormation YAML and JSON, stdin, Markdown and JSON output, and exit code 2 error paths.
+`test.js` uses only Node.js built-ins. Coverage includes the vCPU table, regional rate table, Year 1-2 versus Year 3 math, Multi-AZ and read replica billing, PG12/PG13 calendars, clean PG16/PG17 inputs, Aurora clusters, Terraform resources and modules, TypeScript CDK, Python CDK, CloudFormation YAML and JSON, stdin, Markdown and JSON output, and exit code 2 error paths.
 
 ## Limitations
 
 - Only the four listed regions have built-in rates. Other regions exit with code 2; pass one of the supported regions when the workload runs there.
-- IaC scanning is pattern based, not a full Terraform, TypeScript, Python or YAML parser. Dynamic values without a literal or variable default produce a warning and are skipped.
+- IaC scanning is pattern based, not a full Terraform, TypeScript, Python or YAML parser. Dynamic values without a literal or variable default produce a warning and are skipped. `.tfvars` files are not read. `for_each` is estimated as one copy, with a note.
 - The estimate covers compute Extended Support charges only. Storage, I/O, backups and snapshots are outside scope.
-- Verify current AWS pricing before committing a budget. Support dates and the US rates come from AWS documentation. The `eu-west-1` and `eu-central-1` rates come from Vantage's regional pricing table.
+- Verify current AWS pricing before committing a budget. Support dates come from the AWS RDS and Aurora PostgreSQL release calendars. Rates come from the AWS Price List API (checked 16 Dec 2026). AWS has not yet published provisioned vCPU rates for PostgreSQL 14, so the CLI applies the rate it charges for PostgreSQL 11, 12 and 13. The Serverless v2 ACU rates are published for PostgreSQL 14.

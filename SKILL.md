@@ -1,11 +1,11 @@
 ---
 name: rds-pg14-audit
-description: Read-only estimate of AWS RDS PostgreSQL 11-14 Extended Support surcharges from Terraform, CDK, CloudFormation or describe-db-instances JSON using the free rds-pg14-audit CLI. Use when asked what RDS PostgreSQL 14 will cost after 1 Mar 2027 or which instances are exposed.
+description: Read-only estimate of AWS RDS and Aurora PostgreSQL 11-14 Extended Support surcharges from Terraform, CDK, CloudFormation or describe-db-instances JSON using the free rds-pg14-audit CLI. Use when asked what RDS PostgreSQL 14 will cost after 1 Mar 2027 or which instances are exposed.
 ---
 
 # RDS PostgreSQL 14 surcharge audit (free, read-only)
 
-Find RDS PostgreSQL 11 to 14 instances and estimate the Extended Support surcharge. This skill does not upgrade anything.
+Find RDS and Aurora PostgreSQL 11 to 14 instances and estimate the Extended Support surcharge. This skill does not upgrade anything.
 
 ## Rules
 
@@ -43,7 +43,7 @@ git clone https://github.com/stephanet88/rds-pg14-audit.git /tmp/rds-pg14-audit 
 
 Supported regions: `us-east-1`, `us-west-2`, `eu-west-1`, `eu-central-1`. For any other region say it is unsupported, do not substitute a different one.
 
-Exit codes: `0` no PostgreSQL 11 to 14 found, `1` exposure found, `2` usage or input error. Exit 1 is a normal audit result, not a crash.
+Exit codes: `0` no PostgreSQL 11 to 14 found, `1` exposure found, `2` usage or input error. Exit 1 is a normal audit result, not a crash. If `warnings` has entries ending in `skipped.`, do not call the repo clean: those databases could not be checked.
 
 Use `--md` instead of `--json` for a Markdown report for finance.
 
@@ -56,4 +56,4 @@ Use `--md` instead of `--json` for a Markdown report for finance.
 
 ## Getting off PostgreSQL 14
 
-Upgrade planning is outside this free skill. The paid RDS PG14 Exit Kit adds a planning `SKILL.md` and an upgrade, cutover and rollback runbook (EUR 59 solo, EUR 99 team): https://ackly.app/rds/
+Upgrade planning is outside this free skill. The paid RDS PG14 Exit Kit adds a planning `SKILL.md` and an upgrade, cutover and rollback runbook (EUR 59 solo, EUR 99 team): https://ackly.app/rds/#kit
