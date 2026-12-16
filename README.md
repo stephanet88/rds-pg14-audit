@@ -7,26 +7,26 @@ Everything runs locally. The CLI makes no network calls, needs no AWS credential
 ## Quick start
 
 ```bash
-npx github:stephanet88/rds-pg14-audit --repo ./infra --region us-east-1
+npx github:stephanet88/rds-pg14-audit --repo ./infra
 ```
 
 npm 12 blocks git packages by default (`EALLOWGIT`). On npm 12 use:
 
 ```bash
-npx --allow-git=root github:stephanet88/rds-pg14-audit --repo ./infra --region us-east-1
+npx --allow-git=root github:stephanet88/rds-pg14-audit --repo ./infra
 ```
 
 Or clone it, there is nothing to install:
 
 ```bash
 git clone https://github.com/stephanet88/rds-pg14-audit.git
-node rds-pg14-audit/cli.js --repo ./infra --region us-east-1
+node rds-pg14-audit/cli.js --repo ./infra
 ```
 
 ## Example output
 
 ```text
-rds-pg14-audit v1.1.0
+rds-pg14-audit v1.1.1
 Source: IaC repo (./infra)
 Scanned files: 1 (1 Terraform, 0 CDK, 0 CloudFormation)
 Region(s): us-east-1
@@ -35,7 +35,7 @@ PostgreSQL instances scanned: 2 (0 on PostgreSQL 15+)
 EXPOSURE FOUND: 2 PostgreSQL 11-14 instance(s) will incur RDS Extended Support charges if not upgraded.
 Billable vCPUs: 10
 Year 1-2: $730.00/mo | $8,760.00/yr
-Year 3:   $1,460.00/mo | $17,520.00/yr (2x rate)
+Year 3:   $1,460.00/mo | $17,520.00/yr (about 2x rate)
 3-year total: $35,040.00 (24 months Year 1-2 + 12 months Year 3)
 
 Exposure detail:
@@ -63,7 +63,7 @@ aws rds describe-db-instances --region eu-central-1 --output json \
   | npx github:stephanet88/rds-pg14-audit --rds-json - --region eu-central-1 --json
 
 # Scan a local Infrastructure-as-Code repository
-npx github:stephanet88/rds-pg14-audit --repo ./infra --region us-east-1
+npx github:stephanet88/rds-pg14-audit --repo ./infra
 npx github:stephanet88/rds-pg14-audit --repo ./infra --region eu-west-1 --md
 ```
 
@@ -73,7 +73,7 @@ Options:
 | --- | --- |
 | `--rds-json <file>` | AWS CLI JSON from `aws rds describe-db-instances`. Use `-` for stdin. |
 | `--repo <dir>` | Scan `.tf`, `.ts`, `.py`, `.yml`, `.yaml` and `.json` files under a directory. A positional directory also works. |
-| `--region <region>` | Explicit AWS region. Supported: `us-east-1`, `us-west-2`, `eu-west-1`, `eu-central-1`. |
+| `--region <region>` | Explicit AWS region, one of the [regions below](#pricing-model). Default: detected from the input, else `us-east-1`. |
 | `--md` | Write a Markdown report. |
 | `--json` | Write machine-readable JSON. |
 | `--help`, `-h` | Show help. |
@@ -87,7 +87,7 @@ Exit codes:
 | ---: | --- |
 | 0 | Clean. No PostgreSQL 11-14 Extended Support exposure found. |
 | 1 | At least one PostgreSQL 11-14 instance found. |
-| 2 | Usage error, unsupported region, missing file, invalid JSON or unreadable input. |
+| 2 | Usage error, unsupported `--region`, missing file, invalid JSON or unreadable input. |
 
 ## What gets scanned
 
@@ -107,23 +107,50 @@ PostgreSQL 15 and newer are counted as supported and exit 0. If a PostgreSQL res
 
 ## Pricing model
 
-All rates are USD per billable vCPU-hour. Year 3 is exactly 2x the Year 1-2 rate. Reserved Instance and Savings Plan discounts do not apply to RDS Extended Support. Provisioned Aurora PostgreSQL uses the same rates.
+All rates are USD per billable vCPU-hour. Year 3 is about 2x the Year 1-2 rate (AWS rounds each rate, so a few regions are $0.001 off exactly 2x). Reserved Instance and Savings Plan discounts do not apply to RDS Extended Support. Provisioned Aurora PostgreSQL uses the same rates.
 
-| Region | Name | Years 1-2 | Year 3 |
-| --- | --- | ---: | ---: |
-| `us-east-1` | US East (N. Virginia) | $0.100 | $0.200 |
-| `us-west-2` | US West (Oregon) | $0.100 | $0.200 |
-| `eu-west-1` | Europe (Ireland) | $0.112 | $0.224 |
-| `eu-central-1` | Europe (Frankfurt) | $0.122 | $0.244 |
+| Region | Name | Years 1-2, per vCPU-hour | Year 3, per vCPU-hour | Years 1-2, per ACU-hour | Year 3, per ACU-hour |
+| --- | --- | ---: | ---: | ---: | ---: |
+| `us-east-1` | US East (N. Virginia) | $0.100 | $0.200 | $0.085 | $0.170 |
+| `us-east-2` | US East (Ohio) | $0.100 | $0.200 | $0.085 | $0.170 |
+| `us-west-1` | US West (N. California) | $0.112 | $0.224 | $0.095 | $0.190 |
+| `us-west-2` | US West (Oregon) | $0.100 | $0.200 | $0.085 | $0.170 |
+| `ca-central-1` | Canada (Central) | $0.108 | $0.216 | $0.092 | $0.184 |
+| `ca-west-1` | Canada West (Calgary) | $0.108 | $0.216 | $0.092 | $0.184 |
+| `mx-central-1` | Mexico (Central) | $0.105 | $0.210 | $0.089 | $0.179 |
+| `sa-east-1` | South America (Sao Paulo) | $0.210 | $0.419 | $0.178 | $0.356 |
+| `eu-west-1` | Europe (Ireland) | $0.112 | $0.224 | $0.095 | $0.190 |
+| `eu-west-2` | Europe (London) | $0.118 | $0.235 | $0.100 | $0.200 |
+| `eu-west-3` | Europe (Paris) | $0.118 | $0.235 | $0.100 | $0.200 |
+| `eu-central-1` | Europe (Frankfurt) | $0.122 | $0.244 | $0.104 | $0.207 |
+| `eu-central-2` | Europe (Zurich) | $0.134 | $0.269 | $0.114 | $0.228 |
+| `eu-north-1` | Europe (Stockholm) | $0.103 | $0.206 | $0.087 | $0.175 |
+| `eu-south-1` | Europe (Milan) | $0.118 | $0.235 | $0.100 | $0.200 |
+| `eu-south-2` | Europe (Spain) | $0.112 | $0.224 | $0.095 | $0.190 |
+| `af-south-1` | Africa (Cape Town) | $0.133 | $0.266 | $0.113 | $0.226 |
+| `ap-east-1` | Asia Pacific (Hong Kong) | $0.132 | $0.264 | $0.112 | $0.224 |
+| `ap-east-2` | Asia Pacific (Taipei) | $0.108 | $0.216 | $0.092 | $0.184 |
+| `ap-northeast-1` | Asia Pacific (Tokyo) | $0.120 | $0.240 | $0.102 | $0.204 |
+| `ap-northeast-2` | Asia Pacific (Seoul) | $0.120 | $0.240 | $0.102 | $0.204 |
+| `ap-northeast-3` | Asia Pacific (Osaka) | $0.120 | $0.240 | $0.102 | $0.204 |
+| `ap-south-1` | Asia Pacific (Mumbai) | $0.114 | $0.228 | $0.097 | $0.194 |
+| `ap-south-2` | Asia Pacific (Hyderabad) | $0.114 | $0.228 | $0.097 | $0.194 |
+| `ap-southeast-1` | Asia Pacific (Singapore) | $0.120 | $0.240 | $0.102 | $0.204 |
+| `ap-southeast-2` | Asia Pacific (Sydney) | $0.120 | $0.240 | $0.102 | $0.204 |
+| `ap-southeast-3` | Asia Pacific (Jakarta) | $0.120 | $0.240 | $0.102 | $0.204 |
+| `ap-southeast-4` | Asia Pacific (Melbourne) | $0.120 | $0.240 | $0.102 | $0.204 |
+| `ap-southeast-5` | Asia Pacific (Malaysia) | $0.108 | $0.216 | $0.092 | $0.184 |
+| `ap-southeast-6` | Asia Pacific (New Zealand) | $0.126 | $0.252 | $0.102 | $0.204 |
+| `ap-southeast-7` | Asia Pacific (Thailand) | $0.108 | $0.216 | $0.092 | $0.184 |
+| `il-central-1` | Israel (Tel Aviv) | $0.118 | $0.235 | $0.100 | $0.200 |
+| `me-central-1` | Middle East (UAE) | $0.123 | $0.246 | $0.105 | $0.209 |
+| `me-south-1` | Middle East (Bahrain) | $0.123 | $0.246 | $0.105 | $0.209 |
+| `us-gov-east-1` | AWS GovCloud (US-East) | $0.120 | $0.240 | $0.102 | $0.204 |
+| `us-gov-west-1` | AWS GovCloud (US-West) | $0.120 | $0.240 | $0.102 | $0.204 |
 
-Aurora Serverless v2 is billed per ACU-hour consumed, not per vCPU. The CLI reports these instances and the rate but leaves them out of the totals, because the cost depends on usage:
+Aurora Serverless v2 is billed per ACU-hour consumed, not per vCPU. The CLI reports these instances and the rate but leaves them out of the totals, because the cost depends on usage.
 
-| Region | Years 1-2, per ACU-hour | Year 3, per ACU-hour |
-| --- | ---: | ---: |
-| `us-east-1` | $0.085 | $0.170 |
-| `us-west-2` | $0.085 | $0.170 |
-| `eu-west-1` | $0.095 | $0.190 |
-| `eu-central-1` | $0.104 | $0.207 |
+If the region detected from the Terraform provider, CDK code, `AvailabilityZone` or `AWS_REGION` is not in this table, the CLI uses the `us-east-1` rates as a baseline estimate and prints a `WARN`. An unsupported `--region` exits with code 2 and lists the supported regions.
 
 Billing rules:
 
@@ -190,7 +217,7 @@ Region(s): eu-west-1
 
 Exposure found: 2 PostgreSQL 11-14 instance(s) in eu-west-1. If left unupgraded, these instances will incur RDS Extended Support surcharges.
 
-| Metric | Year 1-2 rate | Year 3 rate (2x) |
+| Metric | Year 1-2 rate | Year 3 rate (about 2x) |
 | --- | ---: | ---: |
 | Exposed instances | 2 | 2 |
 | Billable vCPUs | 10 | 10 |
@@ -212,10 +239,7 @@ Rates are in USD per billable vCPU-hour. Reserved Instance and Savings Plan disc
 
 | Region | Name | Year 1-2 rate per vCPU-hour | Year 3 rate per vCPU-hour |
 | --- | --- | ---: | ---: |
-| us-east-1 | US East (N. Virginia) | $0.100 | $0.200 |
-| us-west-2 | US West (Oregon) | $0.100 | $0.200 |
 | eu-west-1 | Europe (Ireland) | $0.112 | $0.224 |
-| eu-central-1 | Europe (Frankfurt) | $0.122 | $0.244 |
 
 | Billing rule | Treatment |
 | --- | --- |
@@ -286,11 +310,11 @@ Details, a free calculator and free read-only preflight SQL: https://ackly.app/r
 npm test
 ```
 
-`test.js` uses only Node.js built-ins. Coverage includes the vCPU table, regional rate table, Year 1-2 versus Year 3 math, Multi-AZ and read replica billing, PG12/PG13 calendars, clean PG16/PG17 inputs, Aurora clusters, Terraform resources and modules, TypeScript CDK, Python CDK, CloudFormation YAML and JSON, stdin, Markdown and JSON output, and exit code 2 error paths.
+`test.js` uses only Node.js built-ins. Coverage includes the vCPU table, regional rate table, the unknown region fallback, Year 1-2 versus Year 3 math, Multi-AZ and read replica billing, PG12/PG13 calendars, clean PG16/PG17 inputs, Aurora clusters, Terraform resources and modules, TypeScript CDK, Python CDK, CloudFormation YAML and JSON, stdin, Markdown and JSON output, and exit code 2 error paths.
 
 ## Limitations
 
-- Only the four listed regions have built-in rates. Other regions exit with code 2; pass one of the supported regions when the workload runs there.
+- 36 regions have built-in rates. AWS China, Local Zones and South America (Chile) do not; a detected region without rates falls back to `us-east-1` rates with a `WARN`.
 - IaC scanning is pattern based, not a full Terraform, TypeScript, Python or YAML parser. Dynamic values without a literal or variable default produce a warning and are skipped. `.tfvars` files are not read. `for_each` is estimated as one copy, with a note.
 - The estimate covers compute Extended Support charges only. Storage, I/O, backups and snapshots are outside scope.
-- Verify current AWS pricing before committing a budget. Support dates come from the AWS RDS and Aurora PostgreSQL release calendars. Rates come from the AWS Price List API (checked 16 Dec 2026). AWS has not yet published provisioned vCPU rates for PostgreSQL 14, so the CLI applies the rate it charges for PostgreSQL 11, 12 and 13. The Serverless v2 ACU rates are published for PostgreSQL 14.
+- Verify current AWS pricing before committing a budget. Support dates come from the AWS RDS and Aurora PostgreSQL release calendars. Rates come from the AWS Price List API (checked 16 Dec 2026). AWS has not yet published provisioned vCPU rates for PostgreSQL 14 in most regions, so the CLI applies the rate it charges for earlier versions. The Serverless v2 ACU rates are published for PostgreSQL 14.

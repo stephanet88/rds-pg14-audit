@@ -5,7 +5,7 @@ const fs = require('node:fs');
 const path = require('node:path');
 
 const TOOL = 'rds-pg14-audit';
-const VERSION = '1.1.0';
+const VERSION = '1.1.1';
 const HOURS_PER_MONTH = 730;
 const HOURS_PER_YEAR = 8760;
 
@@ -17,7 +17,7 @@ class UsageError extends Error {
 }
 
 // USD per billable vCPU-hour, same rate for RDS and provisioned Aurora PostgreSQL.
-// Year 3 is exactly 2x the Year 1-2 rate. Aurora Serverless v2 is billed per
+// Year 3 is about 2x the Year 1-2 rate (AWS rounds some regions). Aurora Serverless v2 is billed per
 // ACU-hour instead. Source: AWS Price List API, AmazonRDS offer, 2026-12-15.
 const PRICING = {
   'us-east-1': {
@@ -27,12 +27,54 @@ const PRICING = {
     ratePerAcuHourYear12: 0.085,
     ratePerAcuHourYear3: 0.170,
   },
+  'us-east-2': {
+    label: 'US East (Ohio)',
+    ratePerVcpuHourYear12: 0.100,
+    ratePerVcpuHourYear3: 0.200,
+    ratePerAcuHourYear12: 0.085,
+    ratePerAcuHourYear3: 0.170,
+  },
+  'us-west-1': {
+    label: 'US West (N. California)',
+    ratePerVcpuHourYear12: 0.112,
+    ratePerVcpuHourYear3: 0.224,
+    ratePerAcuHourYear12: 0.095,
+    ratePerAcuHourYear3: 0.190,
+  },
   'us-west-2': {
     label: 'US West (Oregon)',
     ratePerVcpuHourYear12: 0.100,
     ratePerVcpuHourYear3: 0.200,
     ratePerAcuHourYear12: 0.085,
     ratePerAcuHourYear3: 0.170,
+  },
+  'ca-central-1': {
+    label: 'Canada (Central)',
+    ratePerVcpuHourYear12: 0.108,
+    ratePerVcpuHourYear3: 0.216,
+    ratePerAcuHourYear12: 0.092,
+    ratePerAcuHourYear3: 0.184,
+  },
+  'ca-west-1': {
+    label: 'Canada West (Calgary)',
+    ratePerVcpuHourYear12: 0.108,
+    ratePerVcpuHourYear3: 0.216,
+    ratePerAcuHourYear12: 0.092,
+    ratePerAcuHourYear3: 0.184,
+  },
+  'mx-central-1': {
+    label: 'Mexico (Central)',
+    ratePerVcpuHourYear12: 0.105,
+    ratePerVcpuHourYear3: 0.210,
+    ratePerAcuHourYear12: 0.089,
+    ratePerAcuHourYear3: 0.179,
+  },
+  'sa-east-1': {
+    label: 'South America (Sao Paulo)',
+    ratePerVcpuHourYear12: 0.210,
+    ratePerVcpuHourYear3: 0.419,
+    ratePerAcuHourYear12: 0.178,
+    ratePerAcuHourYear3: 0.356,
   },
   'eu-west-1': {
     label: 'Europe (Ireland)',
@@ -41,12 +83,194 @@ const PRICING = {
     ratePerAcuHourYear12: 0.095,
     ratePerAcuHourYear3: 0.190,
   },
+  'eu-west-2': {
+    label: 'Europe (London)',
+    ratePerVcpuHourYear12: 0.118,
+    ratePerVcpuHourYear3: 0.235,
+    ratePerAcuHourYear12: 0.100,
+    ratePerAcuHourYear3: 0.200,
+  },
+  'eu-west-3': {
+    label: 'Europe (Paris)',
+    ratePerVcpuHourYear12: 0.118,
+    ratePerVcpuHourYear3: 0.235,
+    ratePerAcuHourYear12: 0.100,
+    ratePerAcuHourYear3: 0.200,
+  },
   'eu-central-1': {
     label: 'Europe (Frankfurt)',
     ratePerVcpuHourYear12: 0.122,
     ratePerVcpuHourYear3: 0.244,
     ratePerAcuHourYear12: 0.104,
     ratePerAcuHourYear3: 0.207,
+  },
+  'eu-central-2': {
+    label: 'Europe (Zurich)',
+    ratePerVcpuHourYear12: 0.134,
+    ratePerVcpuHourYear3: 0.269,
+    ratePerAcuHourYear12: 0.114,
+    ratePerAcuHourYear3: 0.228,
+  },
+  'eu-north-1': {
+    label: 'Europe (Stockholm)',
+    ratePerVcpuHourYear12: 0.103,
+    ratePerVcpuHourYear3: 0.206,
+    ratePerAcuHourYear12: 0.087,
+    ratePerAcuHourYear3: 0.175,
+  },
+  'eu-south-1': {
+    label: 'Europe (Milan)',
+    ratePerVcpuHourYear12: 0.118,
+    ratePerVcpuHourYear3: 0.235,
+    ratePerAcuHourYear12: 0.100,
+    ratePerAcuHourYear3: 0.200,
+  },
+  'eu-south-2': {
+    label: 'Europe (Spain)',
+    ratePerVcpuHourYear12: 0.112,
+    ratePerVcpuHourYear3: 0.224,
+    ratePerAcuHourYear12: 0.095,
+    ratePerAcuHourYear3: 0.190,
+  },
+  'af-south-1': {
+    label: 'Africa (Cape Town)',
+    ratePerVcpuHourYear12: 0.133,
+    ratePerVcpuHourYear3: 0.266,
+    ratePerAcuHourYear12: 0.113,
+    ratePerAcuHourYear3: 0.226,
+  },
+  'ap-east-1': {
+    label: 'Asia Pacific (Hong Kong)',
+    ratePerVcpuHourYear12: 0.132,
+    ratePerVcpuHourYear3: 0.264,
+    ratePerAcuHourYear12: 0.112,
+    ratePerAcuHourYear3: 0.224,
+  },
+  'ap-east-2': {
+    label: 'Asia Pacific (Taipei)',
+    ratePerVcpuHourYear12: 0.108,
+    ratePerVcpuHourYear3: 0.216,
+    ratePerAcuHourYear12: 0.092,
+    ratePerAcuHourYear3: 0.184,
+  },
+  'ap-northeast-1': {
+    label: 'Asia Pacific (Tokyo)',
+    ratePerVcpuHourYear12: 0.120,
+    ratePerVcpuHourYear3: 0.240,
+    ratePerAcuHourYear12: 0.102,
+    ratePerAcuHourYear3: 0.204,
+  },
+  'ap-northeast-2': {
+    label: 'Asia Pacific (Seoul)',
+    ratePerVcpuHourYear12: 0.120,
+    ratePerVcpuHourYear3: 0.240,
+    ratePerAcuHourYear12: 0.102,
+    ratePerAcuHourYear3: 0.204,
+  },
+  'ap-northeast-3': {
+    label: 'Asia Pacific (Osaka)',
+    ratePerVcpuHourYear12: 0.120,
+    ratePerVcpuHourYear3: 0.240,
+    ratePerAcuHourYear12: 0.102,
+    ratePerAcuHourYear3: 0.204,
+  },
+  'ap-south-1': {
+    label: 'Asia Pacific (Mumbai)',
+    ratePerVcpuHourYear12: 0.114,
+    ratePerVcpuHourYear3: 0.228,
+    ratePerAcuHourYear12: 0.097,
+    ratePerAcuHourYear3: 0.194,
+  },
+  'ap-south-2': {
+    label: 'Asia Pacific (Hyderabad)',
+    ratePerVcpuHourYear12: 0.114,
+    ratePerVcpuHourYear3: 0.228,
+    ratePerAcuHourYear12: 0.097,
+    ratePerAcuHourYear3: 0.194,
+  },
+  'ap-southeast-1': {
+    label: 'Asia Pacific (Singapore)',
+    ratePerVcpuHourYear12: 0.120,
+    ratePerVcpuHourYear3: 0.240,
+    ratePerAcuHourYear12: 0.102,
+    ratePerAcuHourYear3: 0.204,
+  },
+  'ap-southeast-2': {
+    label: 'Asia Pacific (Sydney)',
+    ratePerVcpuHourYear12: 0.120,
+    ratePerVcpuHourYear3: 0.240,
+    ratePerAcuHourYear12: 0.102,
+    ratePerAcuHourYear3: 0.204,
+  },
+  'ap-southeast-3': {
+    label: 'Asia Pacific (Jakarta)',
+    ratePerVcpuHourYear12: 0.120,
+    ratePerVcpuHourYear3: 0.240,
+    ratePerAcuHourYear12: 0.102,
+    ratePerAcuHourYear3: 0.204,
+  },
+  'ap-southeast-4': {
+    label: 'Asia Pacific (Melbourne)',
+    ratePerVcpuHourYear12: 0.120,
+    ratePerVcpuHourYear3: 0.240,
+    ratePerAcuHourYear12: 0.102,
+    ratePerAcuHourYear3: 0.204,
+  },
+  'ap-southeast-5': {
+    label: 'Asia Pacific (Malaysia)',
+    ratePerVcpuHourYear12: 0.108,
+    ratePerVcpuHourYear3: 0.216,
+    ratePerAcuHourYear12: 0.092,
+    ratePerAcuHourYear3: 0.184,
+  },
+  'ap-southeast-6': {
+    label: 'Asia Pacific (New Zealand)',
+    ratePerVcpuHourYear12: 0.126,
+    ratePerVcpuHourYear3: 0.252,
+    ratePerAcuHourYear12: 0.102,
+    ratePerAcuHourYear3: 0.204,
+  },
+  'ap-southeast-7': {
+    label: 'Asia Pacific (Thailand)',
+    ratePerVcpuHourYear12: 0.108,
+    ratePerVcpuHourYear3: 0.216,
+    ratePerAcuHourYear12: 0.092,
+    ratePerAcuHourYear3: 0.184,
+  },
+  'il-central-1': {
+    label: 'Israel (Tel Aviv)',
+    ratePerVcpuHourYear12: 0.118,
+    ratePerVcpuHourYear3: 0.235,
+    ratePerAcuHourYear12: 0.100,
+    ratePerAcuHourYear3: 0.200,
+  },
+  'me-central-1': {
+    label: 'Middle East (UAE)',
+    ratePerVcpuHourYear12: 0.123,
+    ratePerVcpuHourYear3: 0.246,
+    ratePerAcuHourYear12: 0.105,
+    ratePerAcuHourYear3: 0.209,
+  },
+  'me-south-1': {
+    label: 'Middle East (Bahrain)',
+    ratePerVcpuHourYear12: 0.123,
+    ratePerVcpuHourYear3: 0.246,
+    ratePerAcuHourYear12: 0.105,
+    ratePerAcuHourYear3: 0.209,
+  },
+  'us-gov-east-1': {
+    label: 'AWS GovCloud (US-East)',
+    ratePerVcpuHourYear12: 0.120,
+    ratePerVcpuHourYear3: 0.240,
+    ratePerAcuHourYear12: 0.102,
+    ratePerAcuHourYear3: 0.204,
+  },
+  'us-gov-west-1': {
+    label: 'AWS GovCloud (US-West)',
+    ratePerVcpuHourYear12: 0.120,
+    ratePerVcpuHourYear3: 0.240,
+    ratePerAcuHourYear12: 0.102,
+    ratePerAcuHourYear3: 0.204,
   },
 };
 
@@ -138,8 +362,9 @@ Options:
                       Use - to read from stdin.
   --repo <dir>        Scan Terraform (.tf), AWS CDK (.ts/.py) and CloudFormation
                       (.yml/.yaml/.json) files under a directory.
-  --region <region>   Explicit AWS region. Supported: ${SUPPORTED_REGIONS.join(', ')}.
-                      Default: us-east-1 (or detected from the input).
+  --region <region>   Explicit AWS region, see the list below. Default: detected
+                      from the input, else us-east-1. A detected region without
+                      built-in rates uses us-east-1 rates and prints a WARN.
   --md                Write a Markdown report for finance and management.
   --json              Write machine-readable JSON.
   -h, --help          Show this help.
@@ -151,9 +376,9 @@ Exit codes:
   2  Usage error, unsupported region or unreadable input
 
 Pricing (USD per billable vCPU-hour):
-  us-east-1, us-west-2 : $0.100 Years 1-2 | $0.200 Year 3
-  eu-west-1            : $0.112 Years 1-2 | $0.224 Year 3
-  eu-central-1         : $0.122 Years 1-2 | $0.244 Year 3
+${SUPPORTED_REGIONS.map(
+  (r) => `  ${r.padEnd(14)} : ${fmtRate(PRICING[r].ratePerVcpuHourYear12)} Years 1-2 | ${fmtRate(PRICING[r].ratePerVcpuHourYear3)} Year 3`
+).join('\n')}
 
 Aurora PostgreSQL uses the same vCPU rates, 1x per cluster instance.
 Aurora Serverless v2 is billed per ACU-hour and is excluded from totals.
@@ -264,11 +489,17 @@ function envRegion() {
   return normalizeRegionName(raw);
 }
 
-function resolveRegion({ explicitRegion, detectedRegion, detectedSource }) {
+// An explicit --region must be valid. A detected region without built-in rates
+// falls back to us-east-1 with a warning, so real repos still get an estimate.
+function resolveRegion({ explicitRegion, detectedRegion, detectedSource, warnings }) {
   if (explicitRegion) return validateRegionValue(explicitRegion, '--region');
-  if (detectedRegion) return validateRegionValue(detectedRegion, detectedSource || 'detected from input');
-  const env = envRegion();
-  if (env) return validateRegionValue(env, 'AWS_REGION/AWS_DEFAULT_REGION');
+  const region = normalizeRegionName(detectedRegion) || envRegion();
+  if (!region) return 'us-east-1';
+  if (Object.prototype.hasOwnProperty.call(PRICING, region)) return region;
+  const source = detectedRegion ? detectedSource : 'AWS_REGION/AWS_DEFAULT_REGION';
+  warnings.push(
+    `WARN: no built-in rates for AWS region "${region}" (${source}). Using us-east-1 rates as a baseline estimate; actual charges may differ.`
+  );
   return 'us-east-1';
 }
 
@@ -501,7 +732,7 @@ function buildResult({ mode, source, findings, warnings, stats }) {
     },
     summary,
     instances: findings,
-    warnings,
+    warnings: [...new Set(warnings)],
   };
 }
 
@@ -586,6 +817,7 @@ function auditRdsJson(text, { label, explicitRegion }) {
       explicitRegion,
       detectedRegion,
       detectedSource: `AvailabilityZone "${row.AvailabilityZone}" on ${id}`,
+      warnings,
     });
 
     const notes = [];
@@ -1209,6 +1441,7 @@ function scanTerraformFile(relPath, rawText, { explicitRegion, context, overridd
       explicitRegion,
       detectedRegion: providerRegion,
       detectedSource: `AWS provider region in ${relPath}`,
+      warnings,
     });
 
     const notes = [...copyNotes];
@@ -1524,6 +1757,7 @@ function scanCdkFile(relPath, rawText, { explicitRegion }) {
         explicitRegion,
         detectedRegion: regionHint,
         detectedSource: `CDK region hint in ${relPath}`,
+        warnings,
       });
       findings.push(
         ...auroraClusterFindings({
@@ -1551,6 +1785,7 @@ function scanCdkFile(relPath, rawText, { explicitRegion }) {
       explicitRegion,
       detectedRegion: regionHint,
       detectedSource: `CDK region hint in ${relPath}`,
+      warnings,
     });
 
     findings.push(
@@ -1600,6 +1835,7 @@ function scanCdkFile(relPath, rawText, { explicitRegion }) {
       explicitRegion,
       detectedRegion: regionHint,
       detectedSource: `CDK region hint in ${relPath}`,
+      warnings,
     });
     const versionLabel = minor != null ? `${major}.${minor}` : String(major);
     warnings.push(
@@ -1820,7 +2056,7 @@ function scanCloudFormationYaml(relPath, rawText, { explicitRegion }) {
             line: block.startLine,
             engineVersion,
             majorVersion: major,
-            region: resolveRegion({ explicitRegion }),
+            region: resolveRegion({ explicitRegion, warnings }),
           },
         })
       );
@@ -1850,7 +2086,7 @@ function scanCloudFormationYaml(relPath, rawText, { explicitRegion }) {
     const idVal = parseYamlScalar(idRaw, parameters);
     const id =
       idVal != null && String(idVal).trim() !== '' ? String(idVal).trim() : block.id;
-    const region = resolveRegion({ explicitRegion });
+    const region = resolveRegion({ explicitRegion, warnings });
 
     const notes = [];
     if (isCluster) {
@@ -2017,7 +2253,7 @@ function scanCloudFormationJson(relPath, rawText, { explicitRegion }) {
             line,
             engineVersion,
             majorVersion: major,
-            region: resolveRegion({ explicitRegion }),
+            region: resolveRegion({ explicitRegion, warnings }),
           },
         })
       );
@@ -2046,7 +2282,7 @@ function scanCloudFormationJson(relPath, rawText, { explicitRegion }) {
         : props.DBClusterIdentifier;
     const idVal = resolveCfnJsonValue(idRaw, parameters);
     const id = idVal != null && String(idVal).trim() !== '' ? String(idVal).trim() : logicalId;
-    const region = resolveRegion({ explicitRegion });
+    const region = resolveRegion({ explicitRegion, warnings });
 
     const notes = [];
     if (isCluster) {
@@ -2289,7 +2525,7 @@ function renderTerminal(result) {
       `Year 1-2: ${fmtUsd(s.monthlyYear12)}/mo | ${fmtUsd(s.annualYear12)}/yr`
     );
     lines.push(
-      `Year 3:   ${fmtUsd(s.monthlyYear3)}/mo | ${fmtUsd(s.annualYear3)}/yr (2x rate)`
+      `Year 3:   ${fmtUsd(s.monthlyYear3)}/mo | ${fmtUsd(s.annualYear3)}/yr (about 2x rate)`
     );
     lines.push(
       `3-year total: ${fmtUsd(s.threeYearTotal)} (24 months Year 1-2 + 12 months Year 3)`
@@ -2365,7 +2601,7 @@ function renderMarkdown(result) {
   lines.push('');
 
   if (s.exposureFound) {
-    lines.push('| Metric | Year 1-2 rate | Year 3 rate (2x) |');
+    lines.push('| Metric | Year 1-2 rate | Year 3 rate (about 2x) |');
     lines.push('| --- | ---: | ---: |');
     lines.push(`| Exposed instances | ${s.exposedInstances} | ${s.exposedInstances} |`);
     lines.push(`| Billable vCPUs | ${fmtInt(s.billableVcpus)} | ${fmtInt(s.billableVcpus)} |`);
@@ -2420,7 +2656,7 @@ function renderMarkdown(result) {
   lines.push('');
   lines.push('| Region | Name | Year 1-2 rate per vCPU-hour | Year 3 rate per vCPU-hour |');
   lines.push('| --- | --- | ---: | ---: |');
-  for (const region of SUPPORTED_REGIONS) {
+  for (const region of result.regions) {
     const p = PRICING[region];
     lines.push(
       `| ${region} | ${mdCell(p.label)} | ${fmtRate(p.ratePerVcpuHourYear12)} | ${fmtRate(

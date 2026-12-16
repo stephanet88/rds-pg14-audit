@@ -142,7 +142,7 @@ test('vCPU lookup table covers db.t3/t4g/m5/m6g/m6i/m7g/r5/r6g/r6i/r7g', () => {
   assert.equal(cli.lookupVcpu(null), null);
 });
 
-test('pricing table has exact regional rates and Year 3 is 2x Year 1-2', () => {
+test('pricing table has exact regional rates and Year 3 is 2x Year 1-2 within AWS rounding', () => {
   assert.equal(cli.PRICING['us-east-1'].ratePerVcpuHourYear12, 0.1);
   assert.equal(cli.PRICING['us-east-1'].ratePerVcpuHourYear3, 0.2);
   assert.equal(cli.PRICING['us-west-2'].ratePerVcpuHourYear12, 0.1);
@@ -152,7 +152,8 @@ test('pricing table has exact regional rates and Year 3 is 2x Year 1-2', () => {
   assert.equal(cli.PRICING['eu-central-1'].ratePerVcpuHourYear12, 0.122);
   assert.equal(cli.PRICING['eu-central-1'].ratePerVcpuHourYear3, 0.244);
   for (const entry of Object.values(cli.PRICING)) {
-    assert.equal(entry.ratePerVcpuHourYear3, Number((entry.ratePerVcpuHourYear12 * 2).toFixed(3)));
+    assert.ok(Math.abs(entry.ratePerVcpuHourYear3 - entry.ratePerVcpuHourYear12 * 2) < 0.0011, entry.label);
+    assert.ok(Math.abs(entry.ratePerAcuHourYear3 - entry.ratePerAcuHourYear12 * 2) < 0.0011, entry.label);
   }
 });
 
@@ -925,7 +926,7 @@ test('CLI usage errors return exit code 2 and help/version return 0', () => {
 
   const version = runCli(['--version']);
   assert.equal(version.status, 0);
-  assert.equal(version.stdout.trim(), '1.1.0');
+  assert.equal(version.stdout.trim(), '1.1.1');
   for (const f of ['package.json', 'package-lock.json']) {
     assert.equal(JSON.parse(fs.readFileSync(path.join(__dirname, f), 'utf8')).version, cli.VERSION);
   }
@@ -971,7 +972,7 @@ test('invalid paths, invalid JSON, conflicting flags and unsupported regions ret
   assert.equal(fileAsRepo.status, 2);
   assert.match(fileAsRepo.stderr, /not a directory/);
 
-  const badRegion = runCli(['--rds-json', validJson, '--region', 'ap-south-1']);
+  const badRegion = runCli(['--rds-json', validJson, '--region', 'us-esat-1']);
   assert.equal(badRegion.status, 2);
   assert.match(badRegion.stderr, /Unsupported AWS region/);
 
@@ -1027,16 +1028,126 @@ function scanRepo(files, region = 'us-east-1') {
 
 const brief = (res) => res.json.instances.map((i) => [i.id, i.engine, i.engineVersion, i.instanceClass, i.billableVcpus]);
 
-test('Aurora Serverless v2 ACU rates match the AWS price list', () => {
-  const acu = Object.fromEntries(
-    Object.entries(cli.PRICING).map(([r, p]) => [r, [p.ratePerAcuHourYear12, p.ratePerAcuHourYear3]])
-  );
-  assert.deepEqual(acu, {
-    'us-east-1': [0.085, 0.17],
-    'us-west-2': [0.085, 0.17],
-    'eu-west-1': [0.095, 0.19],
-    'eu-central-1': [0.104, 0.207],
+// [vCPU Years 1-2, vCPU Year 3, ACU Years 1-2, ACU Year 3], AWS Price List API, 2026-12-15.
+const AWS_RATES = {
+  'us-east-1': [0.1, 0.2, 0.085, 0.17],
+  'us-east-2': [0.1, 0.2, 0.085, 0.17],
+  'us-west-1': [0.112, 0.224, 0.095, 0.19],
+  'us-west-2': [0.1, 0.2, 0.085, 0.17],
+  'ca-central-1': [0.108, 0.216, 0.092, 0.184],
+  'sa-east-1': [0.21, 0.419, 0.178, 0.356],
+  'eu-west-1': [0.112, 0.224, 0.095, 0.19],
+  'eu-west-2': [0.118, 0.235, 0.1, 0.2],
+  'eu-west-3': [0.118, 0.235, 0.1, 0.2],
+  'eu-central-1': [0.122, 0.244, 0.104, 0.207],
+  'eu-north-1': [0.103, 0.206, 0.087, 0.175],
+  'eu-south-1': [0.118, 0.235, 0.1, 0.2],
+  'ap-south-1': [0.114, 0.228, 0.097, 0.194],
+  'ap-southeast-1': [0.12, 0.24, 0.102, 0.204],
+  'ap-southeast-2': [0.12, 0.24, 0.102, 0.204],
+  'ap-northeast-1': [0.12, 0.24, 0.102, 0.204],
+};
+const ratesOf = (p) => [p.ratePerVcpuHourYear12, p.ratePerVcpuHourYear3, p.ratePerAcuHourYear12, p.ratePerAcuHourYear3];
+
+test('major region vCPU and Serverless v2 ACU rates match the AWS price list', () => {
+  for (const [region, rates] of Object.entries(AWS_RATES)) assert.deepEqual(ratesOf(cli.PRICING[region]), rates, region);
+});
+
+test('README rate table lists every built-in region with the same rates as the CLI', () => {
+  const readme = fs.readFileSync(path.join(__dirname, 'README.md'), 'utf8');
+  for (const [region, p] of Object.entries(cli.PRICING)) {
+    const row = `| \`${region}\` | ${p.label} | ${ratesOf(p).map((n) => `$${n.toFixed(3)}`).join(' | ')} |`;
+    assert.ok(readme.includes(row), row);
+  }
+  assert.ok(readme.includes(`- ${cli.SUPPORTED_REGIONS.length} regions have built-in rates.`));
+});
+
+const PG14_TF =
+  'resource "aws_db_instance" "db" {\n  identifier = "orders"\n  engine = "postgres"\n  engine_version = "14.10"\n  instance_class = "db.r6g.xlarge"\n}\n';
+const provider = (region) => `provider "aws" {\n  region = "${region}"\n}\n`;
+
+test('Terraform providers.tf region: newly added regions are priced at their own rate', () => {
+  // db.r6g.xlarge, Single-AZ: 4 vCPU x rate x 8760 hours.
+  const annual = {
+    'us-east-2': [3504, 7008],
+    'eu-west-2': [4134.72, 8234.4],
+    'ca-central-1': [3784.32, 7568.64],
+    'ap-southeast-2': [4204.8, 8409.6],
+    'ap-northeast-1': [4204.8, 8409.6],
+  };
+  for (const [region, expected] of Object.entries(annual)) {
+    const res = scanRepo({ 'main.tf': PG14_TF, 'providers.tf': provider(region) }, null);
+    assert.equal(res.status, 1, res.stderr);
+    assert.equal(res.json.region, region);
+    assert.deepEqual([res.json.summary.annualYear12, res.json.summary.annualYear3], expected, region);
+    assert.deepEqual(res.json.warnings, []);
+  }
+});
+
+const UNKNOWN_REGION_WARN = /^WARN: no built-in rates for AWS region "xx-new-1" \((.+)\)\. Using us-east-1 rates/;
+
+test('providers.tf region without built-in rates warns and uses us-east-1, explicit --region exits 2', () => {
+  const second = PG14_TF.replace('"db"', '"db2"');
+  const tf = scanRepo({ 'main.tf': PG14_TF + second, 'providers.tf': provider('xx-new-1') }, null);
+  assert.equal(tf.status, 1, tf.stderr);
+  assert.equal(tf.json.region, 'us-east-1');
+  assert.equal(tf.json.summary.annualYear12, 7008);
+  assert.equal(tf.json.warnings.length, 1, 'same warning is reported once');
+  assert.equal(tf.json.warnings[0].match(UNKNOWN_REGION_WARN)[1], 'AWS provider region in main.tf');
+
+  const text = runCli(['--repo', tf.dir]);
+  assert.equal(text.status, 1);
+  assert.match(text.stdout, /- WARN: no built-in rates for AWS region "xx-new-1"/);
+  assert.match(text.stdout.trimEnd(), /\/rds\/#kit$/);
+  assert.match(runCli(['--repo', tf.dir, '--md']).stdout, /- WARN: no built-in rates/);
+
+  const explicit = runCli(['--repo', tf.dir, '--region', 'xx-new-1']);
+  assert.equal(explicit.status, 2);
+  assert.equal(explicit.stdout, '');
+  for (const region of cli.SUPPORTED_REGIONS) assert.ok(explicit.stderr.split('\n')[0].includes(region), region);
+  assert.equal(runCliJson(['--repo', tf.dir, '--region', 'eu-west-2']).json.region, 'eu-west-2');
+});
+
+test('unknown region fallback also covers CDK, CloudFormation, AWS_REGION and AvailabilityZone', () => {
+  const cdk = (code) => ({ 'stack.ts': `const env = { region: 'xx-new-1' };\n${code}\n` });
+  const db = { Type: 'AWS::RDS::DBInstance', Properties: { Engine: 'postgres', EngineVersion: '14.1', DBInstanceClass: 'db.r6g.large' } };
+  const cluster = { Type: 'AWS::RDS::DBCluster', Properties: { Engine: 'aurora-postgresql', EngineVersion: '14.6' } };
+  const json = (r) => ({ 't.json': JSON.stringify({ AWSTemplateFormatVersion: '2010-09-09', Resources: { Db: r } }) });
+  const yaml = (r) => ({
+    't.yaml': [
+      "AWSTemplateFormatVersion: '2010-09-09'",
+      'Resources:',
+      '  Db:',
+      `    Type: ${r.Type}`,
+      '    Properties:',
+      ...Object.entries(r.Properties).map(([k, v]) => `      ${k}: '${v}'`),
+      '',
+    ].join('\n'),
   });
+  const env = { AWS_REGION: 'xx-new-1' };
+  const cases = [
+    [cdk("new rds.DatabaseInstance(this, 'Db', { engine: rds.DatabaseInstanceEngine.postgres({ version: rds.PostgresEngineVersion.VER_14 }) });")],
+    [cdk("new rds.DatabaseCluster(this, 'Db', { engine: rds.DatabaseClusterEngine.auroraPostgres({ version: rds.AuroraPostgresEngineVersion.VER_14_6 }) });")],
+    [cdk('foo(rds.PostgresEngineVersion.VER_14);')],
+    [json(db), { env }],
+    [json(cluster), { env }],
+    [yaml(db), { env }],
+    [yaml(cluster), { env }],
+  ];
+  for (const [files, options] of cases) {
+    const dir = tmpDir();
+    writeFiles(dir, files);
+    const res = runCliJson(['--repo', dir], options);
+    const label = JSON.stringify(files);
+    assert.equal(res.status, 1, label + res.stderr);
+    assert.equal(res.json.region, 'us-east-1');
+    assert.equal(res.json.warnings.filter((w) => UNKNOWN_REGION_WARN.test(w)).length, 1, label);
+  }
+
+  const row = { DBInstanceIdentifier: 'a', Engine: 'postgres', EngineVersion: '14.1', DBInstanceClass: 'db.r6g.large', AvailabilityZone: 'xx-new-1a' };
+  const res = runCliJson(['--rds-json', writeJson(tmpDir(), 'rds.json', [row])]);
+  assert.equal(res.status, 1);
+  assert.match(res.json.warnings[0], UNKNOWN_REGION_WARN);
 });
 
 test('Terraform module: terraform-aws-modules/rds/aws on PG14 with Multi-AZ and sibling variables.tf', () => {

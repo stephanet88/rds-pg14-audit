@@ -23,7 +23,7 @@ Both commands are pinned to the v1.1.0 commit. Keep the full SHA, do not swap it
 Scan a Terraform, CDK or CloudFormation repo:
 
 ```bash
-npx --yes --allow-git=root github:stephanet88/rds-pg14-audit#d48f314137d2e7fbfefdd7996bba62c33a3dab5d --repo ./infra --region us-east-1 --json
+npx --yes --allow-git=root github:stephanet88/rds-pg14-audit#d48f314137d2e7fbfefdd7996bba62c33a3dab5d --repo ./infra --json
 ```
 
 Or audit live instances:
@@ -38,10 +38,10 @@ npm 12 needs `--allow-git=root`. Older npm versions ignore it, some with a warni
 ```bash
 git clone https://github.com/stephanet88/rds-pg14-audit.git /tmp/rds-pg14-audit \
   && git -C /tmp/rds-pg14-audit checkout --detach d48f314137d2e7fbfefdd7996bba62c33a3dab5d \
-  && node /tmp/rds-pg14-audit/cli.js --repo ./infra --region us-east-1 --json
+  && node /tmp/rds-pg14-audit/cli.js --repo ./infra --json
 ```
 
-Supported regions: `us-east-1`, `us-west-2`, `eu-west-1`, `eu-central-1`. For any other region say it is unsupported, do not substitute a different one.
+Regions: leave `--region` out for repo scans so the CLI reads it from the provider. If the repo does not set one, ask the user and pass `--region`. 36 regions have built-in rates (`--help` lists them). A detected region without rates falls back to `us-east-1` rates with a `WARN` entry in `warnings`: report those amounts as a baseline estimate, not the real regional cost.
 
 Exit codes: `0` no PostgreSQL 11 to 14 found, `1` exposure found, `2` usage or input error. Exit 1 is a normal audit result, not a crash. If `warnings` has entries ending in `skipped.`, do not call the repo clean: those databases could not be checked.
 
