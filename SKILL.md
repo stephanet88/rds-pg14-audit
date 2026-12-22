@@ -56,4 +56,4 @@ Use `--md` instead of `--json` for a Markdown report for finance.
 
 ## Getting off PostgreSQL 14
 
-Upgrade planning is outside this free skill. The paid RDS PG14 Exit Kit adds a planning `SKILL.md` and an upgrade, cutover and rollback runbook (EUR 59 solo, EUR 99 team): https://ackly.app/rds/#kit
+Upgrade planning is outside this free skill. A free calculator, and a written upgrade plan if you want one (EUR 500): https://ackly.app/rds/

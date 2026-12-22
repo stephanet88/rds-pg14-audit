@@ -926,7 +926,7 @@ test('CLI usage errors return exit code 2 and help/version return 0', () => {
 
   const version = runCli(['--version']);
   assert.equal(version.status, 0);
-  assert.equal(version.stdout.trim(), '1.1.1');
+  assert.equal(version.stdout.trim(), '1.1.2');
   for (const f of ['package.json', 'package-lock.json']) {
     assert.equal(JSON.parse(fs.readFileSync(path.join(__dirname, f), 'utf8')).version, cli.VERSION);
   }
@@ -989,12 +989,12 @@ test('README has no em dashes and documents usage and sample Markdown output', (
   assert.match(readme, /\/usr\/bin\/env node|--rds-json/);
 });
 
-test('exit kit footer: last line of terminal output on exposure, never in --json, --md or clean runs', () => {
+test('footer: last line of terminal output on exposure, never in --json, --md or clean runs', () => {
   const footer = /ackly\.app|buy\.stripe\.com/;
   const exposed = ['--rds-json', writeJson(tmpDir(), 'rds.json', sampleRdsJson)];
   const text = runCli(exposed);
   assert.equal(text.status, 1);
-  assert.match(text.stdout.trimEnd().split('\n').at(-1), /https:\/\/ackly\.app\/rds\/#kit$/);
+  assert.match(text.stdout.trimEnd().split('\n').at(-1), /https:\/\/ackly\.app\/rds\/$/);
   assert.equal(text.stdout.match(/ackly\.app/g).length, 1);
 
   const { stdout, stderr, json } = runCliJson(exposed);
@@ -1098,7 +1098,7 @@ test('providers.tf region without built-in rates warns and uses us-east-1, expli
   const text = runCli(['--repo', tf.dir]);
   assert.equal(text.status, 1);
   assert.match(text.stdout, /- WARN: no built-in rates for AWS region "xx-new-1"/);
-  assert.match(text.stdout.trimEnd(), /\/rds\/#kit$/);
+  assert.match(text.stdout.trimEnd(), /\/rds\/$/);
   assert.match(runCli(['--repo', tf.dir, '--md']).stdout, /- WARN: no built-in rates/);
 
   const explicit = runCli(['--repo', tf.dir, '--region', 'xx-new-1']);
@@ -1216,7 +1216,7 @@ module "aurora" {
   assert.equal(res.json.instances[0].calendar.extendedSupportStarts, '2027-03-01');
   const text = runCli(['--repo', res.dir]).stdout;
   assert.match(text, /Aurora PostgreSQL 14\.9 .* Aurora instance \(x1\)/);
-  assert.match(text.trimEnd(), /https:\/\/ackly\.app\/rds\/#kit$/);
+  assert.match(text.trimEnd(), /https:\/\/ackly\.app\/rds\/$/);
 });
 
 test('Terraform module: aws_rds_engine_version data source and serverless v2', () => {

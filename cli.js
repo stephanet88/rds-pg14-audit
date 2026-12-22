@@ -5,7 +5,7 @@ const fs = require('node:fs');
 const path = require('node:path');
 
 const TOOL = 'rds-pg14-audit';
-const VERSION = '1.1.1';
+const VERSION = '1.1.2';
 const HOURS_PER_MONTH = 730;
 const HOURS_PER_YEAR = 8760;
 
@@ -2558,7 +2558,7 @@ function renderTerminal(result) {
     lines.push(`Warnings (${result.warnings.length}):`);
     for (const w of result.warnings) lines.push(`  - ${w}`);
   }
-  if (s.exposureFound) lines.push('', 'Exit Kit for this surcharge (agent SKILL.md + upgrade runbook, EUR 59 solo / EUR 99 team): https://ackly.app/rds/#kit');
+  if (s.exposureFound) lines.push('', 'Free calculator, and a written upgrade plan if you want one: https://ackly.app/rds/');
 
   return `${lines.join('\n')}\n`;
 }
