@@ -5,9 +5,12 @@ const fs = require('node:fs');
 const path = require('node:path');
 
 const TOOL = 'rds-pg14-audit';
-const VERSION = '1.1.2';
+const VERSION = '1.2.0';
 const HOURS_PER_MONTH = 730;
 const HOURS_PER_YEAR = 8760;
+const EXT_SUPPORT_OFF = 'open-source-rds-extended-support-disabled';
+const EXT_SUPPORT_OFF_NOTE =
+  'Extended Support is switched off here. AWS schedules a required major upgrade instead, with downtime. If that upgrade fails, AWS switches Extended Support on and the charges start.';
 
 class UsageError extends Error {
   constructor(message) {
@@ -48,6 +51,13 @@ const PRICING = {
     ratePerAcuHourYear12: 0.085,
     ratePerAcuHourYear3: 0.170,
   },
+  'us-west-2-lax-1': {
+    label: 'US West (Los Angeles)',
+    ratePerVcpuHourYear12: 0.120,
+    ratePerVcpuHourYear3: 0.240,
+    ratePerAcuHourYear12: 0.102,
+    ratePerAcuHourYear3: 0.204,
+  },
   'ca-central-1': {
     label: 'Canada (Central)',
     ratePerVcpuHourYear12: 0.108,
@@ -75,6 +85,13 @@ const PRICING = {
     ratePerVcpuHourYear3: 0.419,
     ratePerAcuHourYear12: 0.178,
     ratePerAcuHourYear3: 0.356,
+  },
+  'sa-west-1': {
+    label: 'South America (Chile)',
+    ratePerVcpuHourYear12: 0.110,
+    ratePerVcpuHourYear3: 0.220,
+    ratePerAcuHourYear12: 0.0935,
+    ratePerAcuHourYear3: 0.187,
   },
   'eu-west-1': {
     label: 'Europe (Ireland)',
@@ -110,6 +127,13 @@ const PRICING = {
     ratePerVcpuHourYear3: 0.269,
     ratePerAcuHourYear12: 0.114,
     ratePerAcuHourYear3: 0.228,
+  },
+  'eu-central-1-ist-1': {
+    label: 'Turkey (Istanbul)',
+    ratePerVcpuHourYear12: 0.128,
+    ratePerVcpuHourYear3: 0.256,
+    ratePerAcuHourYear12: null,
+    ratePerAcuHourYear3: null,
   },
   'eu-north-1': {
     label: 'Europe (Stockholm)',
@@ -194,6 +218,13 @@ const PRICING = {
     ratePerVcpuHourYear3: 0.240,
     ratePerAcuHourYear12: 0.102,
     ratePerAcuHourYear3: 0.204,
+  },
+  'ap-southeast-1-han-1': {
+    label: 'Vietnam (Hanoi)',
+    ratePerVcpuHourYear12: 0.120,
+    ratePerVcpuHourYear3: 0.240,
+    ratePerAcuHourYear12: null,
+    ratePerAcuHourYear3: null,
   },
   'ap-southeast-2': {
     label: 'Asia Pacific (Sydney)',
@@ -304,38 +335,58 @@ const CALENDAR = {
   },
 };
 
-const SIZE_VCPUS = {
-  micro: 2,
-  small: 2,
-  medium: 2,
-  large: 2,
-  xlarge: 4,
-  '2xlarge': 8,
-  '4xlarge': 16,
-  '8xlarge': 32,
-  '12xlarge': 48,
-  '16xlarge': 64,
-  '24xlarge': 96,
-  '32xlarge': 128,
-};
-
-const FAMILY_SIZES = {
-  t3: ['micro', 'small', 'medium', 'large', 'xlarge', '2xlarge'],
-  t4g: ['micro', 'small', 'medium', 'large', 'xlarge', '2xlarge'],
-  m5: ['large', 'xlarge', '2xlarge', '4xlarge', '8xlarge', '12xlarge', '16xlarge', '24xlarge'],
-  m6g: ['large', 'xlarge', '2xlarge', '4xlarge', '8xlarge', '12xlarge', '16xlarge'],
-  m6i: ['large', 'xlarge', '2xlarge', '4xlarge', '8xlarge', '12xlarge', '16xlarge', '24xlarge', '32xlarge'],
-  m7g: ['large', 'xlarge', '2xlarge', '4xlarge', '8xlarge', '12xlarge', '16xlarge'],
-  r5: ['large', 'xlarge', '2xlarge', '4xlarge', '8xlarge', '12xlarge', '16xlarge', '24xlarge'],
-  r6g: ['large', 'xlarge', '2xlarge', '4xlarge', '8xlarge', '12xlarge', '16xlarge'],
-  r6i: ['large', 'xlarge', '2xlarge', '4xlarge', '8xlarge', '12xlarge', '16xlarge', '24xlarge', '32xlarge'],
-  r7g: ['large', 'xlarge', '2xlarge', '4xlarge', '8xlarge', '12xlarge', '16xlarge'],
+// AWS Price List API, AmazonRDS index.csv for all 40 region files (18 Dec 2026): size:vCPU by family.
+const VCPU_FAMILIES = {
+  c6gd: 'medium:1 large:2 xlarge:4 2xlarge:8 4xlarge:16 8xlarge:32 12xlarge:48 16xlarge:64',
+  m1: 'small:1 medium:1 large:2 xlarge:4',
+  m2: 'xlarge:2 2xlarge:4 4xlarge:8',
+  m3: 'medium:1 large:2 xlarge:4 2xlarge:8',
+  m4: 'large:2 xlarge:4 2xlarge:8 4xlarge:16 10xlarge:40 16xlarge:64',
+  m5: 'large:2 xlarge:4 2xlarge:8 4xlarge:16 8xlarge:32 12xlarge:48 16xlarge:64 24xlarge:96',
+  m5d: 'large:2 xlarge:4 2xlarge:8 4xlarge:16 8xlarge:32 12xlarge:48 16xlarge:64 24xlarge:96',
+  m6g: 'large:2 xlarge:4 2xlarge:8 4xlarge:16 8xlarge:32 12xlarge:48 16xlarge:64',
+  m6gd: 'large:2 xlarge:4 2xlarge:8 4xlarge:16 8xlarge:32 12xlarge:48 16xlarge:64',
+  m6i: 'large:2 xlarge:4 2xlarge:8 4xlarge:16 8xlarge:32 12xlarge:48 16xlarge:64 24xlarge:96 32xlarge:128',
+  m6id: 'large:2 xlarge:4 2xlarge:8 4xlarge:16 8xlarge:32 12xlarge:48 16xlarge:64 24xlarge:96 32xlarge:128',
+  m6idn: 'large:2 xlarge:4 2xlarge:8 4xlarge:16 8xlarge:32 12xlarge:48 16xlarge:64 24xlarge:96 32xlarge:128',
+  m6in: 'large:2 xlarge:4 2xlarge:8 4xlarge:16 8xlarge:32 12xlarge:48 16xlarge:64 24xlarge:96 32xlarge:128',
+  m7g: 'large:2 xlarge:4 2xlarge:8 4xlarge:16 8xlarge:32 12xlarge:48 16xlarge:64',
+  m7i: 'large:2 xlarge:4 2xlarge:8 4xlarge:16 8xlarge:32 12xlarge:48 16xlarge:64 24xlarge:96 48xlarge:192',
+  m8a: 'large:2 xlarge:4 2xlarge:8 4xlarge:16 8xlarge:32 12xlarge:48 16xlarge:64 24xlarge:96 48xlarge:192',
+  m8g: 'large:2 xlarge:4 2xlarge:8 4xlarge:16 8xlarge:32 12xlarge:48 16xlarge:64 24xlarge:96 48xlarge:192',
+  m8gd: 'large:2 xlarge:4 2xlarge:8 4xlarge:16 8xlarge:32 12xlarge:48 16xlarge:64 24xlarge:96 48xlarge:192',
+  m9g: 'large:2 xlarge:4 2xlarge:8 4xlarge:16 8xlarge:32 12xlarge:48 16xlarge:64 24xlarge:96 48xlarge:192',
+  r3: 'large:2 xlarge:4 2xlarge:8 4xlarge:16 8xlarge:32',
+  r4: 'large:2 xlarge:4 2xlarge:8 4xlarge:16 8xlarge:32 16xlarge:64',
+  r5: 'large:2 xlarge:4 2xlarge:8 4xlarge:16 8xlarge:32 12xlarge:48 16xlarge:64 24xlarge:96',
+  r5b: 'large:2 xlarge:4 2xlarge:8 4xlarge:16 8xlarge:32 12xlarge:48 16xlarge:64 24xlarge:96',
+  r5d: 'large:2 xlarge:4 2xlarge:8 4xlarge:16 8xlarge:32 12xlarge:48 16xlarge:64 24xlarge:96',
+  r6g: 'large:2 xlarge:4 2xlarge:8 4xlarge:16 8xlarge:32 12xlarge:48 16xlarge:64',
+  r6gd: 'large:2 xlarge:4 2xlarge:8 4xlarge:16 8xlarge:32 12xlarge:48 16xlarge:64',
+  r6i: 'large:2 xlarge:4 2xlarge:8 4xlarge:16 8xlarge:32 12xlarge:48 16xlarge:64 24xlarge:96 32xlarge:128',
+  r6id: 'large:2 xlarge:4 2xlarge:8 4xlarge:16 8xlarge:32 12xlarge:48 16xlarge:64 24xlarge:96 32xlarge:128',
+  r6idn: 'large:2 xlarge:4 2xlarge:8 4xlarge:16 8xlarge:32 12xlarge:48 16xlarge:64 24xlarge:96 32xlarge:128',
+  r6in: 'large:2 xlarge:4 2xlarge:8 4xlarge:16 8xlarge:32 12xlarge:48 16xlarge:64 24xlarge:96 32xlarge:128',
+  r7g: 'large:2 xlarge:4 2xlarge:8 4xlarge:16 8xlarge:32 12xlarge:48 16xlarge:64',
+  r7i: 'large:2 xlarge:4 2xlarge:8 4xlarge:16 8xlarge:32 12xlarge:48 16xlarge:64 24xlarge:96 48xlarge:192',
+  r8a: 'large:2 xlarge:4 2xlarge:8 4xlarge:16 8xlarge:32 12xlarge:48 16xlarge:64 24xlarge:96 48xlarge:192',
+  r8g: 'large:2 xlarge:4 2xlarge:8 4xlarge:16 8xlarge:32 12xlarge:48 16xlarge:64 24xlarge:96 48xlarge:192',
+  r8gd: 'large:2 xlarge:4 2xlarge:8 4xlarge:16 8xlarge:32 12xlarge:48 16xlarge:64 24xlarge:96 48xlarge:192',
+  r9g: 'large:2 xlarge:4 2xlarge:8 4xlarge:16 8xlarge:32 12xlarge:48 16xlarge:64 24xlarge:96 48xlarge:192',
+  t1: 'micro:1',
+  t2: 'micro:1 small:1 medium:2 large:2 xlarge:4 2xlarge:8',
+  t3: 'micro:2 small:2 medium:2 large:2 xlarge:4 2xlarge:8',
+  t4g: 'micro:2 small:2 medium:2 large:2 xlarge:4 2xlarge:8',
+  x2g: 'large:2 xlarge:4 2xlarge:8 4xlarge:16 8xlarge:32 12xlarge:48 16xlarge:64',
+  x2idn: '16xlarge:64 24xlarge:96 32xlarge:128',
+  x2iedn: 'xlarge:4 2xlarge:8 4xlarge:16 8xlarge:32 16xlarge:64 24xlarge:96 32xlarge:128',
 };
 
 const VCPU_TABLE = {};
-for (const [family, sizes] of Object.entries(FAMILY_SIZES)) {
-  for (const size of sizes) {
-    VCPU_TABLE[`db.${family}.${size}`] = SIZE_VCPUS[size];
+for (const [family, spec] of Object.entries(VCPU_FAMILIES)) {
+  for (const pair of spec.split(' ')) {
+    const [size, vcpus] = pair.split(':');
+    VCPU_TABLE[`db.${family}.${size}`] = Number(vcpus);
   }
 }
 
@@ -348,14 +399,15 @@ const CFN_INSTANCE_KEYS = new Set([
   'SourceDBInstanceIdentifier',
   'DBInstanceIdentifier',
   'DBClusterIdentifier',
+  'EngineLifecycleSupport',
 ]);
 
 const USAGE = `rds-pg14-audit v${VERSION}
 
 Usage:
-  rds-pg14-audit --rds-json <file|-> [--region <aws-region>] [--md | --json]
-  rds-pg14-audit --repo <dir> [--region <aws-region>] [--md | --json]
-  rds-pg14-audit <repo-dir> [--region <aws-region>] [--md | --json]
+  rds-pg14-audit --rds-json <file|-> [--region <aws-region>] [--as-of YYYY-MM-DD] [--md | --json]
+  rds-pg14-audit --repo <dir> [--region <aws-region>] [--as-of YYYY-MM-DD] [--md | --json]
+  rds-pg14-audit <repo-dir> [--region <aws-region>] [--as-of YYYY-MM-DD] [--md | --json]
 
 Options:
   --rds-json <file>   AWS CLI JSON from: aws rds describe-db-instances --output json
@@ -363,8 +415,9 @@ Options:
   --repo <dir>        Scan Terraform (.tf), AWS CDK (.ts/.py) and CloudFormation
                       (.yml/.yaml/.json) files under a directory.
   --region <region>   Explicit AWS region, see the list below. Default: detected
-                      from the input, else us-east-1. A detected region without
-                      built-in rates uses us-east-1 rates and prints a WARN.
+                      from the input, else us-east-1 with a WARN. A detected
+                      region without built-in rates uses us-east-1 rates with a WARN.
+  --as-of <date>      Count what is still to pay from YYYY-MM-DD (UTC). Default: today.
   --md                Write a Markdown report for finance and management.
   --json              Write machine-readable JSON.
   -h, --help          Show this help.
@@ -374,6 +427,7 @@ Exit codes:
   0  No PostgreSQL 11-14 Extended Support exposure found
   1  PostgreSQL 11-14 Extended Support exposure found
   2  Usage error, unsupported region or unreadable input
+  3  Inconclusive: no exposure found, but some PostgreSQL resources could not be read
 
 Pricing (USD per billable vCPU-hour):
 ${SUPPORTED_REGIONS.map(
@@ -383,7 +437,7 @@ ${SUPPORTED_REGIONS.map(
 Aurora PostgreSQL uses the same vCPU rates, 1x per cluster instance.
 Aurora Serverless v2 is billed per ACU-hour and is excluded from totals.
 Multi-AZ doubles billable vCPUs. Read replicas are billed 1-for-1.
-Reserved Instances and Savings Plans do not discount Extended Support.`;
+Reserved Instance discounts do not apply to RDS Extended Support.`;
 
 function round2(n) {
   return Math.round((n + Number.EPSILON) * 100) / 100;
@@ -417,6 +471,46 @@ function fmtDate(iso) {
   if (parts.length !== 3 || parts.some((p) => !Number.isFinite(p))) return String(iso);
   const months = ['Jan', 'Feb', 'Mar', 'Apr', 'May', 'Jun', 'Jul', 'Aug', 'Sep', 'Oct', 'Nov', 'Dec'];
   return `${parts[2]} ${months[parts[1] - 1]} ${parts[0]}`;
+}
+
+function todayIso() {
+  return new Date().toISOString().slice(0, 10);
+}
+
+function parseIsoDate(value) {
+  if (!/^\d{4}-\d{2}-\d{2}$/.test(String(value || ''))) return null;
+  const [y, m, d] = String(value).split('-').map(Number);
+  const dt = new Date(Date.UTC(y, m - 1, d));
+  if (dt.getUTCFullYear() !== y || dt.getUTCMonth() !== m - 1 || dt.getUTCDate() !== d) return null;
+  return { y, m, d, t: dt.getTime() };
+}
+
+// Whole calendar months from `from` to `to` inclusive; a month already begun counts by days left in it.
+function countMonths(from, to, year3Starts) {
+  const s = parseIsoDate(from);
+  const e = parseIsoDate(to);
+  const y3 = parseIsoDate(year3Starts);
+  if (!s || !e || !y3 || s.t > e.t) return { months12: 0, months3: 0 };
+  let months12 = 0;
+  let months3 = 0;
+  let y = s.y;
+  let m = s.m;
+  while (y < e.y || (y === e.y && m <= e.m)) {
+    const daysInMonth = new Date(Date.UTC(y, m, 0)).getUTCDate();
+    let part = 1;
+    if (y === s.y && m === s.m) {
+      const left = daysInMonth - s.d + 1;
+      if (left < daysInMonth) part = left / daysInMonth;
+    }
+    if (Date.UTC(y, m - 1, 1) >= y3.t) months3 += part;
+    else months12 += part;
+    m += 1;
+    if (m === 13) {
+      m = 1;
+      y += 1;
+    }
+  }
+  return { months12, months3 };
 }
 
 function mdCell(value) {
@@ -494,7 +588,10 @@ function envRegion() {
 function resolveRegion({ explicitRegion, detectedRegion, detectedSource, warnings }) {
   if (explicitRegion) return validateRegionValue(explicitRegion, '--region');
   const region = normalizeRegionName(detectedRegion) || envRegion();
-  if (!region) return 'us-east-1';
+  if (!region) {
+    warnings.push('WARN: no region found, us-east-1 prices used, give --region');
+    return 'us-east-1';
+  }
   if (Object.prototype.hasOwnProperty.call(PRICING, region)) return region;
   const source = detectedRegion ? detectedSource : 'AWS_REGION/AWS_DEFAULT_REGION';
   warnings.push(
@@ -523,7 +620,9 @@ function getPricing(region) {
 }
 
 function billingLabel(finding) {
+  if (finding.extendedSupportOff) return 'Extended Support switched off';
   if (finding.billingMode === 'aurora-instance') return 'Aurora instance (x1)';
+  if (finding.billingMode === 'multi-az-cluster-member') return 'Multi-AZ DB cluster member (x1)';
   if (finding.billingMode === 'multi-az-cluster' || finding.billingMultiplier === 3) {
     return 'Multi-AZ cluster (x3)';
   }
@@ -547,58 +646,95 @@ function createFinding(params) {
     role = 'primary',
     region,
     billingMultiplier,
+    clusterMember = false,
+    extendedSupportOff = false,
     notes = [],
+    asOf = todayIso(),
   } = params;
 
   const rates = getPricing(region);
   const vcpus = lookupVcpu(instanceClass);
+  const calendar = CALENDAR[majorVersion] ? { ...CALENDAR[majorVersion] } : null;
   let multiplier;
-  if (billingMultiplier != null) multiplier = billingMultiplier;
+  if (clusterMember) multiplier = 1;
+  else if (billingMultiplier != null) multiplier = billingMultiplier;
   else multiplier = multiAz ? 2 : 1;
 
   let billingMode;
   if (isAuroraPostgresEngine(engine)) billingMode = 'aurora-instance';
   else if (multiplier === 3) billingMode = 'multi-az-cluster';
+  else if (clusterMember) billingMode = 'multi-az-cluster-member';
   else if (role === 'read-replica') billingMode = multiAz ? 'multi-az-read-replica' : 'single-az-read-replica';
   else billingMode = multiAz ? 'multi-az' : 'single-az';
 
-  const billableVcpus = vcpus == null ? null : vcpus * multiplier;
-  let cost;
-  if (billableVcpus == null) {
-    cost = {
-      hourlyYear12: null,
-      monthlyYear12: null,
-      annualYear12: null,
-      hourlyYear3: null,
-      monthlyYear3: null,
-      annualYear3: null,
-      threeYearTotal: null,
-    };
-  } else {
+  const priced = !extendedSupportOff && calendar != null && vcpus != null;
+  const billableVcpus = priced ? vcpus * multiplier : null;
+  const chargesStart = calendar ? calendar.extendedSupportStarts : null;
+  const chargesEnd = calendar ? calendar.extendedSupportEnds : null;
+  let ended = false;
+  let monthsYear12 = null;
+  let monthsYear3 = null;
+  let cost = {
+    hourlyYear12: null,
+    monthlyYear12: null,
+    annualYear12: null,
+    hourlyYear3: null,
+    monthlyYear3: null,
+    annualYear3: null,
+    remainingTotal: null,
+  };
+  if (priced) {
     const hourlyYear12 = billableVcpus * rates.ratePerVcpuHourYear12;
     const annualYear12 = round2(hourlyYear12 * HOURS_PER_YEAR);
     const hourlyYear3 = billableVcpus * rates.ratePerVcpuHourYear3;
     const annualYear3 = round2(hourlyYear3 * HOURS_PER_YEAR);
-    cost = {
-      hourlyYear12: round4(hourlyYear12),
-      monthlyYear12: round2(hourlyYear12 * HOURS_PER_MONTH),
-      annualYear12,
-      hourlyYear3: round4(hourlyYear3),
-      monthlyYear3: round2(hourlyYear3 * HOURS_PER_MONTH),
-      annualYear3,
-      threeYearTotal: round2(annualYear12 * 2 + annualYear3),
-    };
+    const monthlyYear12 = round2(hourlyYear12 * HOURS_PER_MONTH);
+    const monthlyYear3 = round2(hourlyYear3 * HOURS_PER_MONTH);
+    if (asOf > chargesEnd) {
+      ended = true;
+      monthsYear12 = 0;
+      monthsYear3 = 0;
+      cost = {
+        hourlyYear12: 0,
+        monthlyYear12: 0,
+        annualYear12: 0,
+        hourlyYear3: 0,
+        monthlyYear3: 0,
+        annualYear3: 0,
+        remainingTotal: 0,
+      };
+    } else {
+      const from = asOf > chargesStart ? asOf : chargesStart;
+      const m = countMonths(from, chargesEnd, calendar.year3Starts);
+      monthsYear12 = round4(m.months12);
+      monthsYear3 = round4(m.months3);
+      cost = {
+        hourlyYear12: round4(hourlyYear12),
+        monthlyYear12,
+        annualYear12,
+        hourlyYear3: round4(hourlyYear3),
+        monthlyYear3,
+        annualYear3,
+        remainingTotal: round2(m.months12 * monthlyYear12 + m.months3 * monthlyYear3),
+      };
+    }
   }
 
   const allNotes = notes.filter(Boolean);
+  if (extendedSupportOff) allNotes.push(EXT_SUPPORT_OFF_NOTE);
+  if (ended) allNotes.push(`Extended Support ended on ${chargesEnd}. AWS no longer offers it there; look at this instance today.`);
   if (isServerlessClass(instanceClass)) {
     const p = PRICING[rates.region];
-    allNotes.push(
-      `Aurora Serverless v2 Extended Support is billed per ACU-hour consumed: ${fmtRate(p.ratePerAcuHourYear12)} Years 1-2, ${fmtRate(p.ratePerAcuHourYear3)} Year 3 in ${rates.region}. Not included in totals because it depends on usage.`
-    );
+    if (p.ratePerAcuHourYear12 == null || p.ratePerAcuHourYear3 == null) {
+      allNotes.push(
+        `Aurora Serverless v2 Extended Support is billed per ACU-hour consumed; no ACU rate is published for ${rates.region}. Not included in totals because it depends on usage.`
+      );
+    } else {
+      allNotes.push(
+        `Aurora Serverless v2 Extended Support is billed per ACU-hour consumed: ${fmtRate(p.ratePerAcuHourYear12)} Years 1-2, ${fmtRate(p.ratePerAcuHourYear3)} Year 3 in ${rates.region}. Not included in totals because it depends on usage.`
+      );
+    }
   }
-
-  const calendar = CALENDAR[majorVersion] ? { ...CALENDAR[majorVersion] } : null;
 
   return {
     source,
@@ -614,7 +750,7 @@ function createFinding(params) {
     multiAz: Boolean(multiAz),
     billingMode,
     billingMultiplier: multiplier,
-    billableVcpus,
+    billableVcpus: ended ? 0 : billableVcpus,
     region: rates.region,
     ratePerVcpuHourYear12: rates.ratePerVcpuHourYear12,
     ratePerVcpuHourYear3: rates.ratePerVcpuHourYear3,
@@ -624,7 +760,13 @@ function createFinding(params) {
     hourlyYear3: cost.hourlyYear3,
     monthlyYear3: cost.monthlyYear3,
     annualYear3: cost.annualYear3,
-    threeYearTotal: cost.threeYearTotal,
+    chargesStart,
+    chargesEnd,
+    monthsYear12,
+    monthsYear3,
+    remainingTotal: cost.remainingTotal,
+    extendedSupportOff,
+    ended,
     calendar,
     notes: allNotes,
   };
@@ -659,32 +801,44 @@ function auroraClusterFindings({ id, members, warnings, where, base }) {
   return findings;
 }
 
-function summarize(findings, stats) {
-  const sum = (field) => round2(findings.reduce((acc, f) => acc + (typeof f[field] === 'number' ? f[field] : 0), 0));
-  const hourlyYear12 = round4(findings.reduce((acc, f) => acc + (f.hourlyYear12 || 0), 0));
-  const hourlyYear3 = round4(findings.reduce((acc, f) => acc + (f.hourlyYear3 || 0), 0));
-  const billableVcpus = findings.reduce((acc, f) => acc + (f.billableVcpus || 0), 0);
+function summarize(findings, stats, asOf) {
+  const priced = findings.filter((f) => !f.extendedSupportOff && f.calendar && f.billableVcpus != null);
+  const unpriced = findings.filter((f) => !f.extendedSupportOff && !(f.calendar && f.billableVcpus != null));
+  const off = findings.filter((f) => f.extendedSupportOff);
+  const hasPriced = priced.length > 0;
+  const sum = (field) => round2(priced.reduce((acc, f) => acc + (typeof f[field] === 'number' ? f[field] : 0), 0));
+  const sumHourly = (field) => round4(priced.reduce((acc, f) => acc + (typeof f[field] === 'number' ? f[field] : 0), 0));
+  const billableVcpus = priced.reduce((acc, f) => acc + (f.ended ? 0 : f.billableVcpus || 0), 0);
   const exposed = findings.length;
   const supported = stats && typeof stats.supportedInstances === 'number' ? stats.supportedInstances : 0;
+  const incurring = findings.filter(
+    (f) => !f.extendedSupportOff && (priced.includes(f) ? !f.ended && f.remainingTotal > 0 : f.calendar != null && asOf <= f.chargesEnd)
+  ).length;
   return {
+    asOf,
     exposureFound: exposed > 0,
     exposedInstances: exposed,
+    pricedInstances: priced.length,
+    unpricedInstances: unpriced.length,
+    extendedSupportOff: off.length,
+    incurringInstances: incurring,
+    endedInstances: priced.filter((f) => f.ended).length,
     scannedInstances: exposed + supported,
     supportedInstances: supported,
     unknownVcpuInstances: findings.filter((f) => f.vcpus == null).length,
     billableVcpus,
-    hourlyYear12,
-    monthlyYear12: sum('monthlyYear12'),
-    annualYear12: sum('annualYear12'),
-    hourlyYear3,
-    monthlyYear3: sum('monthlyYear3'),
-    annualYear3: sum('annualYear3'),
-    threeYearTotal: sum('threeYearTotal'),
+    hourlyYear12: hasPriced ? sumHourly('hourlyYear12') : null,
+    monthlyYear12: hasPriced ? sum('monthlyYear12') : null,
+    annualYear12: hasPriced ? sum('annualYear12') : null,
+    hourlyYear3: hasPriced ? sumHourly('hourlyYear3') : null,
+    monthlyYear3: hasPriced ? sum('monthlyYear3') : null,
+    annualYear3: hasPriced ? sum('annualYear3') : null,
+    remainingTotal: hasPriced ? sum('remainingTotal') : null,
   };
 }
 
-function buildResult({ mode, source, findings, warnings, stats }) {
-  const summary = summarize(findings, stats);
+function buildResult({ mode, source, findings, warnings, stats, asOf = todayIso() }) {
+  const summary = summarize(findings, stats, asOf);
   const usedRegions = [];
   for (const finding of findings) {
     if (!usedRegions.includes(finding.region)) usedRegions.push(finding.region);
@@ -714,6 +868,7 @@ function buildResult({ mode, source, findings, warnings, stats }) {
     tool: TOOL,
     version: VERSION,
     generatedAt: new Date().toISOString(),
+    asOf,
     mode,
     source,
     region: regions.length === 1 ? regions[0] : 'mixed',
@@ -740,7 +895,7 @@ function buildResult({ mode, source, findings, warnings, stats }) {
 // AWS CLI JSON mode
 // ---------------------------------------------------------------------------
 
-function auditRdsJson(text, { label, explicitRegion }) {
+function auditRdsJson(text, { label, explicitRegion, asOf = todayIso() }) {
   if (!text || !String(text).trim()) {
     throw new UsageError(`No JSON content received from ${label}.`);
   }
@@ -809,8 +964,17 @@ function auditRdsJson(text, { label, explicitRegion }) {
       String(row.ReadReplicaSourceDBInstanceIdentifier).trim() !== '';
     const isListedReplica =
       row.DBInstanceIdentifier != null && replicaIds.has(String(row.DBInstanceIdentifier));
-    const role = isAurora ? 'cluster-instance' : isReplica || isListedReplica ? 'read-replica' : 'primary';
-    const multiAz = !isAurora && (row.MultiAZ === true || String(row.MultiAZ).toLowerCase() === 'true');
+    const clusterMember =
+      !isAurora && isPostgresEngine(engine) && row.DBClusterIdentifier != null && String(row.DBClusterIdentifier).trim() !== '';
+    const role = isAurora
+      ? 'cluster-instance'
+      : clusterMember
+        ? 'multi-az-cluster-member'
+        : isReplica || isListedReplica
+          ? 'read-replica'
+          : 'primary';
+    const multiAz = !isAurora && !clusterMember && (row.MultiAZ === true || String(row.MultiAZ).toLowerCase() === 'true');
+    const extendedSupportOff = String(row.EngineLifecycleSupport || '').trim() === EXT_SUPPORT_OFF;
 
     const detectedRegion = regionFromAvailabilityZone(row.AvailabilityZone);
     const region = resolveRegion({
@@ -821,17 +985,21 @@ function auditRdsJson(text, { label, explicitRegion }) {
     });
 
     const notes = [];
-    if (String(row.EngineLifecycleSupport || '') === 'open-source-rds-extended-support-disabled') {
-      notes.push(
-        'RDS Extended Support enrollment is disabled; AWS will force a major version upgrade after the standard support end date instead of billing Extended Support.'
-      );
-    }
     if (String(row.DBInstanceStatus || '').toLowerCase() === 'stopped') {
       notes.push('DB instance status is stopped; costs assume it runs for the full exposure period.');
     }
+    if (row.PendingModifiedValues && typeof row.PendingModifiedValues === 'object' && row.PendingModifiedValues.EngineVersion != null) {
+      const pendingVersion = String(row.PendingModifiedValues.EngineVersion).trim();
+      if (pendingVersion) {
+        const pendingMajor = parseMajorVersion(pendingVersion);
+        let note = `Pending change to EngineVersion ${pendingVersion} in PendingModifiedValues.`;
+        if (pendingMajor != null && pendingMajor >= 15) note += ' The charge ends once this upgrade is applied.';
+        notes.push(note);
+      }
+    }
     if (major < 11) {
       warnings.push(
-        `Instance ${id}: PostgreSQL ${major} is older than the tracked PG 11-14 calendar; calendar dates are unavailable and Year 1-2 / Year 3 rates are shown for reference.`
+        `Instance ${id}: PostgreSQL ${major} is older than the tracked PG 11-14 calendar; listed here and left out of the sums.`
       );
     }
 
@@ -848,7 +1016,10 @@ function auditRdsJson(text, { label, explicitRegion }) {
         multiAz,
         role,
         region,
+        clusterMember,
+        extendedSupportOff,
         notes,
+        asOf,
       })
     );
   }
@@ -868,6 +1039,7 @@ function auditRdsJson(text, { label, explicitRegion }) {
     findings,
     warnings,
     stats: { ...stats, scannedInstances: scannedPostgres },
+    asOf,
   });
 }
 
@@ -1260,11 +1432,14 @@ function hclString(raw, ctx) {
 
 function hclCopies(attrs, ctx) {
   if (attrs.count == null) {
-    return { copies: 1, notes: attrs.for_each != null ? ['Uses for_each; estimated as a single copy.'] : [] };
+    return { copies: 1, notes: attrs.for_each != null ? ['Uses for_each; estimated as a single copy.'] : [], warning: null };
   }
   const n = Number(hclString(attrs.count, ctx) ?? NaN);
-  if (Number.isInteger(n) && n >= 0) return { copies: Math.min(n, 100), notes: [] };
-  return { copies: 1, notes: ['count could not be resolved; estimated as a single copy.'] };
+  if (Number.isInteger(n) && n >= 0) {
+    if (n > 1000) return { copies: 1000, notes: [], warning: `count ${n} is above 1000; capped at 1000.` };
+    return { copies: n, notes: [], warning: null };
+  }
+  return { copies: 1, notes: ['count could not be resolved; estimated as a single copy.'], warning: null };
 }
 
 // Entries of a literal HCL map of objects: { one = { ... }, 2 = { ... } }.
@@ -1337,7 +1512,7 @@ function detectTerraformPostgres(attrs, ctx, source, childEngine) {
   return { version, aurora, inferred };
 }
 
-function scanTerraformFile(relPath, rawText, { explicitRegion, context, overriddenDirs = new Set(), tfDirs = new Map() }) {
+function scanTerraformFile(relPath, rawText, { explicitRegion, context, overriddenDirs = new Set(), tfDirs = new Map(), asOf = todayIso() }) {
   const text = stripComments(rawText, 'hcl');
   const findings = [];
   const warnings = [];
@@ -1360,7 +1535,7 @@ function scanTerraformFile(relPath, rawText, { explicitRegion, context, overridd
     const line = lineAt(text, match.index);
     resRe.lastIndex = close + 1;
 
-    const { copies, notes: copyNotes } = hclCopies(attrs, ctx);
+    const { copies, notes: copyNotes, warning: copyWarning } = hclCopies(attrs, ctx);
     if (copies === 0) continue;
 
     const source = isModule ? hclString(attrs.source, ctx) || '' : null;
@@ -1378,12 +1553,16 @@ function scanTerraformFile(relPath, rawText, { explicitRegion, context, overridd
       warnings.push(`${relPath}:${line}: ${type}.${name} ${detected.unresolved} could not be resolved; skipped.`);
       continue;
     }
+    if (copyWarning) warnings.push(`${relPath}:${line}: ${type}.${name} ${copyWarning}`);
     const engineVersion = detected.version;
     const major = parseMajorVersion(engineVersion);
     if (childDir) localModuleDirs.push(childDir);
     if (major >= 15) {
       supported += copies;
       continue;
+    }
+    if (major < 11) {
+      warnings.push(`${relPath}:${line}: ${type}.${name} uses PostgreSQL ${major}, older than the tracked PG 11-14 calendar; listed here and left out of the sums.`);
     }
 
     const isCluster =
@@ -1412,8 +1591,11 @@ function scanTerraformFile(relPath, rawText, { explicitRegion, context, overridd
     let multiAz = false;
     if (multiRes.resolved) {
       multiAz = multiRes.value === true || String(multiRes.value).toLowerCase() === 'true';
+    } else if (!isCluster && attrs.multi_az != null) {
+      warnings.push(`${relPath}:${line}: ${type}.${name} (${id}) multi_az could not be read; priced as Single-AZ; the real price is double if Multi-AZ is on.`);
     }
     if (isCluster) multiAz = true;
+    const extendedSupportOff = hclString(attrs.engine_lifecycle_support, ctx) === EXT_SUPPORT_OFF;
 
     let role = 'primary';
     if (!isCluster && attrs.replicate_source_db != null) role = 'read-replica';
@@ -1462,11 +1644,14 @@ function scanTerraformFile(relPath, rawText, { explicitRegion, context, overridd
         } else {
           const size = Number(hclString(attrs.cluster_size, ctx) ?? NaN);
           const known = Number.isInteger(size) && size > 0;
+          if (known && size > 1000) {
+            warnings.push(`${relPath}:${line}: module.${name} cluster_size ${size} is above 1000; capped at 1000.`);
+          }
           members = [
             {
               name: null,
               instanceClass,
-              copies: known ? Math.min(size, 100) : 1,
+              copies: known ? Math.min(size, 1000) : 1,
               notes: known ? notes : [...notes, 'Instance count could not be resolved; estimated as a single instance.'],
             },
           ];
@@ -1481,6 +1666,7 @@ function scanTerraformFile(relPath, rawText, { explicitRegion, context, overridd
           })
           .map(({ name: memberName, attrs: a }) => {
             const c = hclCopies(a, ctx);
+            if (c.warning) warnings.push(`${relPath}:${line}: aws_rds_cluster_instance.${memberName} ${c.warning}`);
             return {
               name: memberName,
               instanceClass: hclString(a.instance_class, ctx),
@@ -1498,7 +1684,16 @@ function scanTerraformFile(relPath, rawText, { explicitRegion, context, overridd
             members,
             warnings,
             where: `${relPath}:${line}: ${type}.${name}`,
-            base: { source: 'terraform', file: relPath, line, engineVersion, majorVersion: major, region },
+            base: {
+              source: 'terraform',
+              file: relPath,
+              line,
+              engineVersion,
+              majorVersion: major,
+              region,
+              extendedSupportOff,
+              asOf,
+            },
           })
         );
       }
@@ -1524,7 +1719,9 @@ function scanTerraformFile(relPath, rawText, { explicitRegion, context, overridd
           role,
           region,
           billingMultiplier: isCluster ? 3 : undefined,
+          extendedSupportOff,
           notes: notes.slice(),
+          asOf,
         })
       );
     }
@@ -1589,7 +1786,14 @@ function cdkInstanceClass(body) {
 
 // Aurora cluster instances: writer/readers (ClusterInstance.*) or the deprecated
 // instances + instanceProps pair. CDK defaults: 2 instances, db.t3.medium.
-function cdkClusterMembers(body, constructType) {
+function cdkLifecycleOff(body) {
+  return (
+    /\b(?:engineLifecycleSupport|engine_lifecycle_support)\s*[:=]\s*['"]open-source-rds-extended-support-disabled['"]/.test(body) ||
+    /\b(?:engineLifecycleSupport|engine_lifecycle_support)\s*[:=]\s*(?:[A-Za-z_$][\w$]*\.)*EngineLifecycleSupport\.OPEN_SOURCE_RDS_EXTENDED_SUPPORT_DISABLED\b/.test(body)
+  );
+}
+
+function cdkClusterMembers(body, constructType, warnings, where) {
   if (constructType === 'ServerlessCluster') {
     return [{ name: null, instanceClass: null, notes: ['Aurora Serverless v1 cluster; capacity is not a fixed vCPU count.'] }];
   }
@@ -1614,17 +1818,21 @@ function cdkClusterMembers(body, constructType) {
   }
   const count = body.match(/\binstances\s*[:=]\s*([^,\s})]+)/);
   const literal = count && /^\d+$/.test(count[1]);
+  const n = literal ? Number(count[1]) : 0;
+  if (literal && n > 1000 && warnings) {
+    warnings.push(`${where}: instances ${n} is above 1000; capped at 1000.`);
+  }
   return [
     {
       name: null,
       instanceClass: classOf(body),
-      copies: literal ? Math.min(Number(count[1]), 100) : 2,
+      copies: literal ? Math.min(n, 1000) : 2,
       notes: count && !literal ? ['Instance count is not a literal; estimated as 2 instances (CDK default).'] : [],
     },
   ];
 }
 
-function scanCdkFile(relPath, rawText, { explicitRegion }) {
+function scanCdkFile(relPath, rawText, { explicitRegion, asOf = todayIso() }) {
   const lang = relPath.toLowerCase().endsWith('.py') ? 'python' : 'ts';
   const text = stripComments(rawText, lang);
   const findings = [];
@@ -1750,7 +1958,11 @@ function scanCdkFile(relPath, rawText, { explicitRegion }) {
       supported += 1;
       continue;
     }
+    if (major < 11) {
+      warnings.push(`${relPath}:${line}: CDK ${constructType} "${id}" uses PostgreSQL ${major}, older than the tracked PG 11-14 calendar; listed here and left out of the sums.`);
+    }
 
+    const extendedSupportOff = cdkLifecycleOff(body);
     const instanceClass = cdkInstanceClass(body);
     if (constructType !== 'DatabaseInstance' && versionInfo.aurora) {
       const region = resolveRegion({
@@ -1762,10 +1974,19 @@ function scanCdkFile(relPath, rawText, { explicitRegion }) {
       findings.push(
         ...auroraClusterFindings({
           id,
-          members: cdkClusterMembers(body, constructType),
+          members: cdkClusterMembers(body, constructType, warnings, `${relPath}:${line}: CDK ${constructType} "${id}"`),
           warnings,
           where: `${relPath}:${line}: CDK ${constructType} "${id}"`,
-          base: { source: 'cdk', file: relPath, line, engineVersion, majorVersion: major, region },
+          base: {
+            source: 'cdk',
+            file: relPath,
+            line,
+            engineVersion,
+            majorVersion: major,
+            region,
+            extendedSupportOff,
+            asOf,
+          },
         })
       );
       continue;
@@ -1779,6 +2000,10 @@ function scanCdkFile(relPath, rawText, { explicitRegion }) {
     }
 
     const multiMatch = body.match(/multi_?az\s*[:=]\s*(true|false)\b/i);
+    const hasMulti = /\bmulti_?az\b\s*[:=]/i.test(body);
+    if (hasMulti && !multiMatch) {
+      warnings.push(`${relPath}:${line}: CDK ${constructType} "${id}" multiAz could not be read; priced as Single-AZ; the real price is double if Multi-AZ is on.`);
+    }
     const multiAz = multiMatch ? multiMatch[1].toLowerCase() === 'true' : false;
     const role = constructType === 'DatabaseInstanceReadReplica' ? 'read-replica' : 'primary';
     const region = resolveRegion({
@@ -1801,7 +2026,9 @@ function scanCdkFile(relPath, rawText, { explicitRegion }) {
         multiAz,
         role,
         region,
+        extendedSupportOff,
         notes: [],
+        asOf,
       })
     );
   }
@@ -1831,6 +2058,9 @@ function scanCdkFile(relPath, rawText, { explicitRegion }) {
       supported += 1;
       continue;
     }
+    if (major < 11) {
+      warnings.push(`${relPath}:${line}: ${aurora ? 'Aurora' : ''}PostgresEngineVersion.VER_${major} is older than the tracked PG 11-14 calendar; listed here and left out of the sums.`);
+    }
     const region = resolveRegion({
       explicitRegion,
       detectedRegion: regionHint,
@@ -1857,6 +2087,7 @@ function scanCdkFile(relPath, rawText, { explicitRegion }) {
         notes: [
           `Version constant found outside a ${constructName} construct; instance class and Multi-AZ mode are unknown.`,
         ],
+        asOf,
       })
     );
   }
@@ -1933,7 +2164,7 @@ function parseYamlParameters(lines) {
   return params;
 }
 
-function scanCloudFormationYaml(relPath, rawText, { explicitRegion }) {
+function scanCloudFormationYaml(relPath, rawText, { explicitRegion, asOf = todayIso() }) {
   const text = stripYamlComments(rawText);
   const lines = text.split(/\r?\n/);
   const parameters = parseYamlParameters(lines);
@@ -2026,6 +2257,11 @@ function scanCloudFormationYaml(relPath, rawText, { explicitRegion }) {
       supported += 1;
       continue;
     }
+    if (major < 11) {
+      warnings.push(`${relPath}:${block.startLine}: CloudFormation resource ${block.id} uses PostgreSQL ${major}, older than the tracked PG 11-14 calendar; listed here and left out of the sums.`);
+    }
+    const lifecycleVal = parseYamlScalar(props.EngineLifecycleSupport, parameters);
+    const extendedSupportOff = String(lifecycleVal == null ? '' : lifecycleVal).trim() === EXT_SUPPORT_OFF;
 
     const classRaw = isCluster
       ? props.DBClusterInstanceClass != null
@@ -2057,6 +2293,8 @@ function scanCloudFormationYaml(relPath, rawText, { explicitRegion }) {
             engineVersion,
             majorVersion: major,
             region: resolveRegion({ explicitRegion, warnings }),
+            extendedSupportOff,
+            asOf,
           },
         })
       );
@@ -2068,8 +2306,14 @@ function scanCloudFormationYaml(relPath, rawText, { explicitRegion }) {
       warnings.push(classWarning(`${relPath}:${block.startLine}: CloudFormation resource ${block.id}`, instanceClass, 'DBInstanceClass'));
     }
 
-    const multiVal = parseYamlScalar(props.MultiAZ, parameters);
-    const multiAz = isCluster ? true : multiVal === true || String(multiVal).toLowerCase() === 'true';
+    const multiRaw = props.MultiAZ;
+    const multiVal = parseYamlScalar(multiRaw, parameters);
+    const multiReadable =
+      multiVal === true || multiVal === false || (typeof multiVal === 'string' && /^(true|false)$/i.test(multiVal.trim()));
+    if (!isCluster && !isAurora && multiRaw != null && String(multiRaw).trim() !== '' && !multiReadable) {
+      warnings.push(`${relPath}:${block.startLine}: CloudFormation resource ${block.id} MultiAZ could not be read; priced as Single-AZ; the real price is double if Multi-AZ is on.`);
+    }
+    const multiAz = isCluster ? true : multiReadable && (multiVal === true || String(multiVal).toLowerCase() === 'true');
     const role = isAurora
       ? 'cluster-instance'
       : !isCluster && props.SourceDBInstanceIdentifier != null
@@ -2107,7 +2351,9 @@ function scanCloudFormationYaml(relPath, rawText, { explicitRegion }) {
         role,
         region,
         billingMultiplier: isCluster ? 3 : undefined,
+        extendedSupportOff,
         notes,
+        asOf,
       })
     );
   }
@@ -2139,12 +2385,20 @@ function resolveCfnJsonValue(value, parameters, depth = 0) {
   return null;
 }
 
-function scanCloudFormationJson(relPath, rawText, { explicitRegion }) {
+function scanCloudFormationJson(relPath, rawText, { explicitRegion, asOf = todayIso() }) {
   const empty = { findings: [], warnings: [], scannedPostgres: 0, supported: 0 };
   let parsed;
   try {
     parsed = JSON.parse(rawText);
   } catch {
+    if (/AWS::RDS|AWSTemplateFormatVersion/.test(rawText)) {
+      return {
+        findings: [],
+        warnings: [`${relPath}: JSON file has CloudFormation markers but could not be parsed; skipped.`],
+        scannedPostgres: 0,
+        supported: 0,
+      };
+    }
     return empty;
   }
   if (
@@ -2225,6 +2479,11 @@ function scanCloudFormationJson(relPath, rawText, { explicitRegion }) {
       supported += 1;
       continue;
     }
+    if (major < 11) {
+      warnings.push(`${relPath}:${line}: CloudFormation resource ${logicalId} uses PostgreSQL ${major}, older than the tracked PG 11-14 calendar; listed here and left out of the sums.`);
+    }
+    const lifecycleVal = resolveCfnJsonValue(props.EngineLifecycleSupport, parameters);
+    const extendedSupportOff = String(lifecycleVal == null ? '' : lifecycleVal).trim() === EXT_SUPPORT_OFF;
 
     const classRaw = isCluster
       ? props.DBClusterInstanceClass != null
@@ -2254,6 +2513,8 @@ function scanCloudFormationJson(relPath, rawText, { explicitRegion }) {
             engineVersion,
             majorVersion: major,
             region: resolveRegion({ explicitRegion, warnings }),
+            extendedSupportOff,
+            asOf,
           },
         })
       );
@@ -2265,8 +2526,14 @@ function scanCloudFormationJson(relPath, rawText, { explicitRegion }) {
       warnings.push(classWarning(`${relPath}:${line}: CloudFormation resource ${logicalId}`, instanceClass, 'DBInstanceClass'));
     }
 
-    const multiVal = resolveCfnJsonValue(props.MultiAZ, parameters);
-    const multiAz = isCluster ? true : multiVal === true || String(multiVal).toLowerCase() === 'true';
+    const multiRaw = props.MultiAZ;
+    const multiVal = resolveCfnJsonValue(multiRaw, parameters);
+    const multiReadable =
+      typeof multiVal === 'boolean' || (typeof multiVal === 'string' && /^(true|false)$/i.test(multiVal.trim()));
+    if (!isCluster && !isAurora && multiRaw != null && !multiReadable) {
+      warnings.push(`${relPath}:${line}: CloudFormation resource ${logicalId} MultiAZ could not be read; priced as Single-AZ; the real price is double if Multi-AZ is on.`);
+    }
+    const multiAz = isCluster ? true : multiReadable && (multiVal === true || String(multiVal).toLowerCase() === 'true');
     const role = isAurora
       ? 'cluster-instance'
       : !isCluster && props.SourceDBInstanceIdentifier != null
@@ -2303,7 +2570,9 @@ function scanCloudFormationJson(relPath, rawText, { explicitRegion }) {
         role,
         region,
         billingMultiplier: isCluster ? 3 : undefined,
+        extendedSupportOff,
         notes,
+        asOf,
       })
     );
   }
@@ -2381,7 +2650,7 @@ function walkRepo(root) {
   return files;
 }
 
-function auditRepo(repoArg, { explicitRegion }) {
+function auditRepo(repoArg, { explicitRegion, asOf = todayIso() }) {
   const root = path.resolve(repoArg);
   let stat;
   try {
@@ -2403,15 +2672,16 @@ function auditRepo(repoArg, { explicitRegion }) {
   const loaded = [];
   for (const file of files) {
     let text;
+    const isJson = file.path.toLowerCase().endsWith('.json');
     try {
       const st = fs.statSync(file.path);
       if (st.size > 5 * 1024 * 1024) {
-        warnings.push(`Skipped ${path.relative(root, file.path)}: file is larger than 5 MB.`);
+        warnings.push(`Skipped ${path.relative(root, file.path)}: file is larger than 5 MB${isJson ? '; skipped.' : '.'}`);
         continue;
       }
       text = fs.readFileSync(file.path, 'utf8');
     } catch (err) {
-      warnings.push(`Could not read ${path.relative(root, file.path)}: ${err.message}`);
+      warnings.push(`Could not read ${path.relative(root, file.path)}: ${err.message}${isJson ? '; skipped.' : ''}`);
       continue;
     }
     byKind[file.kind] += 1;
@@ -2432,7 +2702,7 @@ function auditRepo(repoArg, { explicitRegion }) {
   const overriddenDirs = new Set();
   for (const { rel, text, kind } of loaded) {
     if (kind !== 'terraform') continue;
-    const { localModuleDirs } = scanTerraformFile(rel, text, { explicitRegion, context: contextFor(rel), tfDirs });
+    const { localModuleDirs } = scanTerraformFile(rel, text, { explicitRegion, context: contextFor(rel), tfDirs, asOf });
     for (const dir of localModuleDirs) overriddenDirs.add(dir);
   }
 
@@ -2440,10 +2710,10 @@ function auditRepo(repoArg, { explicitRegion }) {
     let result;
     try {
       if (kind === 'terraform') {
-        result = scanTerraformFile(rel, text, { explicitRegion, context: contextFor(rel), overriddenDirs, tfDirs });
+        result = scanTerraformFile(rel, text, { explicitRegion, context: contextFor(rel), overriddenDirs, tfDirs, asOf });
       }
-      else if (kind === 'cdk') result = scanCdkFile(rel, text, { explicitRegion });
-      else result = scanCloudFormationFile(rel, text, { explicitRegion });
+      else if (kind === 'cdk') result = scanCdkFile(rel, text, { explicitRegion, asOf });
+      else result = scanCloudFormationFile(rel, text, { explicitRegion, asOf });
     } catch (err) {
       if (err instanceof UsageError) throw err;
       warnings.push(`Skipped ${rel}: ${err.message}`);
@@ -2477,6 +2747,7 @@ function auditRepo(repoArg, { explicitRegion }) {
     findings,
     warnings,
     stats,
+    asOf,
   });
 }
 
@@ -2517,19 +2788,30 @@ function renderTerminal(result) {
         : 'CLEAN: no PostgreSQL 11-14 Extended Support surcharge exposure found.'
     );
   } else {
-    lines.push(
-      `EXPOSURE FOUND: ${s.exposedInstances} PostgreSQL 11-14 instance(s) will incur RDS Extended Support charges if not upgraded.`
-    );
-    lines.push(`Billable vCPUs: ${fmtInt(s.billableVcpus)}`);
-    lines.push(
-      `Year 1-2: ${fmtUsd(s.monthlyYear12)}/mo | ${fmtUsd(s.annualYear12)}/yr`
-    );
-    lines.push(
-      `Year 3:   ${fmtUsd(s.monthlyYear3)}/mo | ${fmtUsd(s.annualYear3)}/yr (about 2x rate)`
-    );
-    lines.push(
-      `3-year total: ${fmtUsd(s.threeYearTotal)} (24 months Year 1-2 + 12 months Year 3)`
-    );
+    if (s.incurringInstances > 0) {
+      lines.push(
+        `EXPOSURE FOUND: ${s.incurringInstances} PostgreSQL 11-14 instance(s) will incur RDS Extended Support charges if not upgraded.`
+      );
+    } else {
+      lines.push(`NO ACTIVE EXTENDED SUPPORT CHARGE: ${s.exposedInstances} PostgreSQL instance(s) listed, see notes.`);
+    }
+    if (s.endedInstances > 0) {
+      lines.push(`Extended Support ended for ${s.endedInstances} instance(s): cost $0, look at them today.`);
+    }
+    if (s.extendedSupportOff > 0) {
+      lines.push(`Extended Support switched off for ${s.extendedSupportOff} instance(s), not in totals.`);
+    }
+    lines.push(`Billable vCPUs: ${s.pricedInstances === 0 ? 'not known, see below' : fmtInt(s.billableVcpus)}`);
+    if (s.pricedInstances === 0) {
+      lines.push('Year 1-2: not known, see below');
+      lines.push('Year 3:   not known, see below');
+      lines.push(`Still to pay until Extended Support ends (counted from ${s.asOf}): not known, see below`);
+    } else {
+      const tail = s.unpricedInstances > 0 ? ` (${s.unpricedInstances} instance(s) left out, no price for them)` : '';
+      lines.push(`Year 1-2: ${fmtUsd(s.monthlyYear12)}/mo | ${fmtUsd(s.annualYear12)}/yr`);
+      lines.push(`Year 3:   ${fmtUsd(s.monthlyYear3)}/mo | ${fmtUsd(s.annualYear3)}/yr (about 2x rate)`);
+      lines.push(`Still to pay until Extended Support ends (counted from ${s.asOf}): ${fmtUsd(s.remainingTotal)}${tail}`);
+    }
     if (s.unknownVcpuInstances > 0) {
       lines.push(`Instances with unknown vCPU excluded from totals: ${s.unknownVcpuInstances}`);
     }
@@ -2539,13 +2821,17 @@ function renderTerminal(result) {
       const location = f.file ? `${f.file}${f.line != null ? `:${f.line}` : ''}` : '';
       const classLabel = f.instanceClass || 'unknown class';
       const vcpuLabel =
-        f.billableVcpus == null ? 'vCPU unknown' : `${fmtInt(f.billableVcpus)} billable vCPU`;
+        f.billableVcpus != null
+          ? `${fmtInt(f.billableVcpus)} billable vCPU`
+          : f.vcpus != null
+            ? `${fmtInt(f.vcpus)} vCPU, not priced`
+            : 'vCPU unknown';
       lines.push(
         `  - [${f.source}] ${f.id} | ${engineLabel(f)} ${f.engineVersion} | ${classLabel} | ${billingLabel(f)} | ${vcpuLabel} | ${f.region}`
       );
-      if (f.billableVcpus != null) {
+      if (typeof f.remainingTotal === 'number') {
         lines.push(
-          `    Monthly: ${fmtUsd(f.monthlyYear12)} Y1-2, ${fmtUsd(f.monthlyYear3)} Y3 | Annual: ${fmtUsd(f.annualYear12)} Y1-2, ${fmtUsd(f.annualYear3)} Y3 | 3-year: ${fmtUsd(f.threeYearTotal)}`
+          `    Monthly: ${fmtUsd(f.monthlyYear12)} Y1-2, ${fmtUsd(f.monthlyYear3)} Y3 | Annual: ${fmtUsd(f.annualYear12)} Y1-2, ${fmtUsd(f.annualYear3)} Y3 | Still to pay: ${fmtUsd(f.remainingTotal)}`
         );
       }
       if (location) lines.push(`    Location: ${location}`);
@@ -2568,10 +2854,13 @@ function renderMarkdown(result) {
   const s = result.summary;
   const reportDate = String(result.generatedAt || '').slice(0, 10);
   const fmtUsdOrNa = (n) => (typeof n === 'number' ? fmtUsd(n) : 'n/a');
+  const priced = s.pricedInstances > 0;
 
   lines.push('# AWS RDS PostgreSQL Extended Support Surcharge Exposure');
   lines.push('');
   lines.push(`Report date: ${reportDate}`);
+  lines.push('');
+  lines.push(`As of: ${result.asOf}`);
   lines.push('');
   lines.push(
     `Source: ${
@@ -2586,9 +2875,23 @@ function renderMarkdown(result) {
   lines.push('## Executive summary');
   lines.push('');
   if (s.exposureFound) {
-    lines.push(
-      `Exposure found: ${s.exposedInstances} PostgreSQL 11-14 instance(s) in ${result.regions.join(', ')}. If left unupgraded, these instances will incur RDS Extended Support surcharges.`
-    );
+    if (s.incurringInstances > 0) {
+      lines.push(
+        `Exposure found: ${s.incurringInstances} PostgreSQL 11-14 instance(s) in ${result.regions.join(', ')}. If left unupgraded, these instances will incur RDS Extended Support surcharges.`
+      );
+    } else {
+      lines.push(
+        `No active Extended Support charge: ${s.exposedInstances} PostgreSQL instance(s) listed in ${result.regions.join(', ')}, see notes.`
+      );
+    }
+    if (s.endedInstances > 0) {
+      lines.push('');
+      lines.push(`Extended Support ended for ${s.endedInstances} instance(s): cost $0, look at them today.`);
+    }
+    if (s.extendedSupportOff > 0) {
+      lines.push('');
+      lines.push(`Extended Support switched off for ${s.extendedSupportOff} instance(s), not included in totals.`);
+    }
   } else {
     lines.push(
       `No exposure found. Scanned ${s.scannedInstances} PostgreSQL instance(s); ${s.supportedInstances} are on PostgreSQL 15 or newer and none are on PostgreSQL 11-14.`
@@ -2604,22 +2907,33 @@ function renderMarkdown(result) {
     lines.push('| Metric | Year 1-2 rate | Year 3 rate (about 2x) |');
     lines.push('| --- | ---: | ---: |');
     lines.push(`| Exposed instances | ${s.exposedInstances} | ${s.exposedInstances} |`);
-    lines.push(`| Billable vCPUs | ${fmtInt(s.billableVcpus)} | ${fmtInt(s.billableVcpus)} |`);
-    lines.push(`| Monthly surcharge | ${fmtUsd(s.monthlyYear12)} | ${fmtUsd(s.monthlyYear3)} |`);
-    lines.push(`| Annual surcharge | ${fmtUsd(s.annualYear12)} | ${fmtUsd(s.annualYear3)} |`);
-    lines.push('');
+    lines.push(`| Priced instances | ${s.pricedInstances} | ${s.pricedInstances} |`);
+    lines.push(`| Unpriced instances | ${s.unpricedInstances} | ${s.unpricedInstances} |`);
+    if (s.extendedSupportOff > 0) {
+      lines.push(`| Extended Support switched off | ${s.extendedSupportOff} | ${s.extendedSupportOff} |`);
+    }
+    const billable = priced ? fmtInt(s.billableVcpus) : 'not known';
+    lines.push(`| Billable vCPUs | ${billable} | ${billable} |`);
     lines.push(
-      `**Estimated 3-year Extended Support surcharge: ${fmtUsd(s.threeYearTotal)}** (24 months at the Year 1-2 rate plus 12 months at the Year 3 rate).`
+      `| Monthly surcharge | ${priced ? fmtUsd(s.monthlyYear12) : 'not known'} | ${priced ? fmtUsd(s.monthlyYear3) : 'not known'} |`
+    );
+    lines.push(
+      `| Annual surcharge | ${priced ? fmtUsd(s.annualYear12) : 'not known'} | ${priced ? fmtUsd(s.annualYear3) : 'not known'} |`
     );
     lines.push('');
-    lines.push(
-      'Rates are in USD per billable vCPU-hour. Reserved Instance and Savings Plan discounts do not apply to RDS Extended Support.'
-    );
+    if (!priced) {
+      lines.push(`**Still to pay until Extended Support ends (counted from ${result.asOf}): not known, see below**`);
+    } else {
+      const tail = s.unpricedInstances > 0 ? ` (${s.unpricedInstances} instance(s) left out, no price for them)` : '';
+      lines.push(`**Still to pay until Extended Support ends (counted from ${result.asOf}): ${fmtUsd(s.remainingTotal)}${tail}**`);
+    }
+    lines.push('');
+    lines.push('Rates are in USD per billable vCPU-hour. Reserved Instance discounts do not apply to RDS Extended Support.');
     lines.push('');
     lines.push('## Exposure detail');
     lines.push('');
     lines.push(
-      '| Instance | Source | Version | Instance class | Billing | Region | Billable vCPUs | Monthly Y1-2 | Monthly Y3 | Annual Y1-2 | Annual Y3 | 3-year total |'
+      '| Instance | Source | Version | Instance class | Billing | Region | Billable vCPUs | Monthly Y1-2 | Monthly Y3 | Annual Y1-2 | Annual Y3 | Still to pay |'
     );
     lines.push('| --- | --- | --- | --- | --- | --- | ---: | ---: | ---: | ---: | ---: | ---: |');
     for (const f of result.instances) {
@@ -2629,10 +2943,10 @@ function renderMarkdown(result) {
         `| ${mdCell(f.id)} | ${mdCell(src)} | ${engineLabel(f)} ${mdCell(f.engineVersion)} | ${mdCell(
           f.instanceClass || 'unknown'
         )} | ${mdCell(billingLabel(f))} | ${mdCell(f.region)} | ${
-          f.billableVcpus == null ? 'unknown' : fmtInt(f.billableVcpus)
+          f.billableVcpus == null ? (f.vcpus == null ? 'unknown' : 'not priced') : fmtInt(f.billableVcpus)
         } | ${fmtUsdOrNa(f.monthlyYear12)} | ${fmtUsdOrNa(f.monthlyYear3)} | ${fmtUsdOrNa(
           f.annualYear12
-        )} | ${fmtUsdOrNa(f.annualYear3)} | ${fmtUsdOrNa(f.threeYearTotal)} |`
+        )} | ${fmtUsdOrNa(f.annualYear3)} | ${fmtUsdOrNa(f.remainingTotal)} |`
       );
     }
     lines.push('');
@@ -2673,9 +2987,11 @@ function renderMarkdown(result) {
   lines.push('| Multi-AZ primary | 2x instance vCPU count (primary plus standby) |');
   lines.push('| Read replica | 1x instance vCPU count per replica |');
   lines.push('| Multi-AZ read replica | 2x instance vCPU count (replica plus standby) |');
-  lines.push('| Multi-AZ DB cluster | 3x instance vCPU count (writer plus two standbys) |');
+  lines.push('| Multi-AZ DB cluster | 3x instance vCPU count (writer plus two read standbys) |');
+  lines.push('| Multi-AZ DB cluster member (JSON) | 1x instance vCPU count per DB instance row |');
+  lines.push('| Extended Support switched off | Listed, not included in any money sum |');
   lines.push('| Hours | 730 per month, 8,760 per year |');
-  lines.push('| 3-year total | 24 months at Year 1-2 rate plus 12 months at Year 3 rate |');
+  lines.push('| Remaining total | Months at the Year 1-2 rate plus months at the Year 3 rate from the as-of date until Extended Support ends; a month already begun counts by days left |');
   lines.push('');
   lines.push('## Extended Support calendar');
   lines.push('');
@@ -2715,7 +3031,7 @@ function renderMarkdown(result) {
     '4. Use RDS Blue/Green Deployments or a tested dump and restore to limit downtime during the major version upgrade.'
   );
   lines.push(
-    '5. Do not budget Reserved Instances or Savings Plans as an offset; they do not discount Extended Support charges.'
+    '5. Reserved Instance discounts do not apply to RDS Extended Support charges (https://aws.amazon.com/rds/postgresql/pricing/).'
   );
   lines.push(
     '6. Review Terraform, CDK and CloudFormation defaults so new PostgreSQL 11-14 instances cannot be created after the cutoff.'
@@ -2748,6 +3064,7 @@ function parseArgs(argv) {
     rdsJson: null,
     repo: null,
     region: null,
+    asOf: null,
     md: false,
     json: false,
     help: false,
@@ -2776,6 +3093,11 @@ function parseArgs(argv) {
       const read = readOptionValue(argv, i, arg, '--region');
       opts.region = read.value;
       i = read.nextIndex;
+    } else if (arg === '--as-of' || arg.startsWith('--as-of=')) {
+      if (opts.asOf != null) throw new UsageError('--as-of may only be given once.');
+      const read = readOptionValue(argv, i, arg, '--as-of');
+      opts.asOf = read.value;
+      i = read.nextIndex;
     } else if (arg.startsWith('-')) {
       throw new UsageError(`Unknown option: ${arg}`);
     } else {
@@ -2795,6 +3117,9 @@ function parseArgs(argv) {
   }
   if (opts.region != null) {
     opts.region = validateRegionValue(opts.region, '--region');
+  }
+  if (opts.asOf != null && !parseIsoDate(opts.asOf)) {
+    throw new UsageError(`Invalid --as-of date "${opts.asOf}"; expected a real date in YYYY-MM-DD format.`);
   }
   return opts;
 }
@@ -2842,9 +3167,9 @@ async function main(argv = process.argv.slice(2)) {
           throw new UsageError(`Could not read --rds-json file "${opts.rdsJson}": ${err.message}`);
         }
       }
-      result = auditRdsJson(text, { label, explicitRegion: opts.region });
+      result = auditRdsJson(text, { label, explicitRegion: opts.region, asOf: opts.asOf || todayIso() });
     } else {
-      result = auditRepo(opts.repo, { explicitRegion: opts.region });
+      result = auditRepo(opts.repo, { explicitRegion: opts.region, asOf: opts.asOf || todayIso() });
     }
   } catch (err) {
     if (err instanceof UsageError) {
@@ -2861,7 +3186,9 @@ async function main(argv = process.argv.slice(2)) {
       ? renderMarkdown(result)
       : renderTerminal(result);
   process.stdout.write(output);
-  return result.summary.exposureFound ? 1 : 0;
+  if (result.summary.exposureFound) return 1;
+  if (isInconclusive(result)) return 3;
+  return 0;
 }
 
 module.exports = {
@@ -2877,6 +3204,9 @@ module.exports = {
   lookupVcpu,
   getPricing,
   parseMajorVersion,
+  parseIsoDate,
+  countMonths,
+  todayIso,
   billingLabel,
   createFinding,
   buildResult,

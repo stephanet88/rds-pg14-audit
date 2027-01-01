@@ -40,6 +40,7 @@ function runCli(args, options = {}) {
     input: options.input,
     env,
     cwd: __dirname,
+    maxBuffer: 32 * 1024 * 1024,
   });
   return {
     status: res.status,
@@ -151,20 +152,31 @@ test('pricing table has exact regional rates and Year 3 is 2x Year 1-2 within AW
   assert.equal(cli.PRICING['eu-west-1'].ratePerVcpuHourYear3, 0.224);
   assert.equal(cli.PRICING['eu-central-1'].ratePerVcpuHourYear12, 0.122);
   assert.equal(cli.PRICING['eu-central-1'].ratePerVcpuHourYear3, 0.244);
+  assert.deepEqual(ratesOf(cli.PRICING['sa-west-1']), [0.11, 0.22, 0.0935, 0.187]);
+  assert.deepEqual(ratesOf(cli.PRICING['eu-central-1-ist-1']), [0.128, 0.256, null, null]);
+  assert.deepEqual(ratesOf(cli.PRICING['ap-southeast-1-han-1']), [0.12, 0.24, null, null]);
+  assert.deepEqual(ratesOf(cli.PRICING['us-west-2-lax-1']), [0.12, 0.24, 0.102, 0.204]);
   for (const entry of Object.values(cli.PRICING)) {
     assert.ok(Math.abs(entry.ratePerVcpuHourYear3 - entry.ratePerVcpuHourYear12 * 2) < 0.0011, entry.label);
-    assert.ok(Math.abs(entry.ratePerAcuHourYear3 - entry.ratePerAcuHourYear12 * 2) < 0.0011, entry.label);
+    if (entry.ratePerAcuHourYear12 == null) {
+      assert.equal(entry.ratePerAcuHourYear3, null, entry.label);
+    } else {
+      assert.ok(Math.abs(entry.ratePerAcuHourYear3 - entry.ratePerAcuHourYear12 * 2) < 0.0011, entry.label);
+    }
   }
 });
 
 test('AWS JSON: Multi-AZ primary plus read replica are billed and summed correctly', () => {
   const dir = tmpDir();
   const file = writeJson(dir, 'rds.json', sampleRdsJson);
-  const res = runCliJson(['--rds-json', file, '--region', 'us-east-1']);
+  const res = runCliJson(['--rds-json', file, '--region', 'us-east-1', '--as-of', '2027-01-01']);
   assert.equal(res.status, 1, res.stderr);
   const { json } = res;
   assert.equal(json.summary.exposureFound, true);
   assert.equal(json.summary.exposedInstances, 2);
+  assert.equal(json.summary.pricedInstances, 2);
+  assert.equal(json.summary.unpricedInstances, 0);
+  assert.equal(json.summary.asOf, '2027-01-01');
   assert.equal(json.summary.supportedInstances, 1);
   assert.equal(json.summary.scannedInstances, 3);
   assert.equal(json.summary.billableVcpus, 10);
@@ -172,7 +184,9 @@ test('AWS JSON: Multi-AZ primary plus read replica are billed and summed correct
   assert.equal(json.summary.annualYear12, 8760);
   assert.equal(json.summary.monthlyYear3, 1460);
   assert.equal(json.summary.annualYear3, 17520);
-  assert.equal(json.summary.threeYearTotal, 35040);
+  assert.equal(json.summary.remainingTotal, 35040);
+  assert.equal(json.summary.threeYearTotal, undefined);
+  assert.equal(json.asOf, '2027-01-01');
   assert.equal(json.instances.length, 2);
 
   const primary = json.instances.find((i) => i.id === 'prod-primary');
@@ -190,7 +204,11 @@ test('AWS JSON: Multi-AZ primary plus read replica are billed and summed correct
   assert.equal(primary.annualYear12, 7008);
   assert.equal(primary.monthlyYear3, 1168);
   assert.equal(primary.annualYear3, 14016);
-  assert.equal(primary.threeYearTotal, 28032);
+  assert.equal(primary.remainingTotal, 28032);
+  assert.equal(primary.chargesStart, '2027-03-01');
+  assert.equal(primary.chargesEnd, '2030-02-28');
+  assert.equal(primary.monthsYear12, 24);
+  assert.equal(primary.monthsYear3, 12);
   assert.equal(primary.annualYear3, primary.annualYear12 * 2);
   assert.equal(primary.calendar.extendedSupportStarts, '2027-03-01');
   assert.equal(primary.calendar.year3Starts, '2029-03-01');
@@ -206,7 +224,9 @@ test('AWS JSON: Multi-AZ primary plus read replica are billed and summed correct
   assert.equal(replica.annualYear12, 1752);
   assert.equal(replica.monthlyYear3, 292);
   assert.equal(replica.annualYear3, 3504);
-  assert.equal(replica.threeYearTotal, 7008);
+  assert.equal(replica.remainingTotal, 7008);
+  assert.equal(replica.monthsYear12, 24);
+  assert.equal(replica.monthsYear3, 12);
 
   assert.equal(primary.ratePerVcpuHourYear12, 0.1);
   assert.equal(primary.ratePerVcpuHourYear3, 0.2);
@@ -261,7 +281,7 @@ test('AWS JSON: regional rates for US West, Ireland and Frankfurt match AWS pric
   ];
 
   for (const c of cases) {
-    const res = runCliJson(['--rds-json', file, '--region', c.region]);
+    const res = runCliJson(['--rds-json', file, '--region', c.region, '--as-of', '2027-01-01']);
     assert.equal(res.status, 1, res.stderr);
     const { json } = res;
     assert.equal(json.region, c.region);
@@ -278,11 +298,11 @@ test('AWS JSON: regional rates for US West, Ireland and Frankfurt match AWS pric
     assert.equal(inst.annualYear12, c.annual12);
     assert.equal(inst.monthlyYear3, c.monthly3);
     assert.equal(inst.annualYear3, c.annual3);
-    assert.equal(inst.threeYearTotal, c.threeYear);
+    assert.equal(inst.remainingTotal, c.threeYear);
     assert.equal(json.summary.monthlyYear12, c.monthly12);
     assert.equal(json.summary.annualYear12, c.annual12);
     assert.equal(json.summary.annualYear3, c.annual3);
-    assert.equal(json.summary.threeYearTotal, c.threeYear);
+    assert.equal(json.summary.remainingTotal, c.threeYear);
   }
 });
 
@@ -342,7 +362,8 @@ test('AWS JSON: clean PG16 and PG17 input exits 0 with zero exposure', () => {
   assert.equal(res.json.summary.exposedInstances, 0);
   assert.equal(res.json.summary.supportedInstances, 2);
   assert.equal(res.json.summary.scannedInstances, 2);
-  assert.equal(res.json.summary.threeYearTotal, 0);
+  assert.equal(res.json.summary.pricedInstances, 0);
+  assert.equal(res.json.summary.remainingTotal, null);
   assert.deepEqual(res.json.instances, []);
 
   const text = runCli(['--rds-json', file, '--region', 'us-east-1']);
@@ -370,7 +391,7 @@ test('AWS JSON: PG12 and PG13 are flagged and raw array JSON is accepted', () =>
       MultiAZ: false,
     },
   ]);
-  const res = runCliJson(['--rds-json', file, '--region', 'us-east-1']);
+  const res = runCliJson(['--rds-json', file, '--region', 'us-east-1', '--as-of', '2027-01-01']);
   assert.equal(res.status, 1, res.stderr);
   assert.equal(res.json.summary.exposedInstances, 2);
   assert.equal(res.json.summary.billableVcpus, 4);
@@ -417,13 +438,13 @@ test('AWS JSON: unknown instance class still flags exposure with a warning', () 
 });
 
 test('stdin input works with --rds-json -', () => {
-  const res = runCliJson(['--rds-json', '-', '--region', 'us-east-1'], {
+  const res = runCliJson(['--rds-json', '-', '--region', 'us-east-1', '--as-of', '2027-01-01'], {
     input: JSON.stringify(sampleRdsJson),
   });
   assert.equal(res.status, 1, res.stderr);
   assert.equal(res.json.source.target, '<stdin>');
   assert.equal(res.json.summary.exposedInstances, 2);
-  assert.equal(res.json.summary.threeYearTotal, 35040);
+  assert.equal(res.json.summary.remainingTotal, 35040);
 });
 
 test('--md produces a CFO-ready Markdown report without em dashes', () => {
@@ -440,7 +461,7 @@ test('--md produces a CFO-ready Markdown report without em dashes', () => {
       },
     ],
   });
-  const res = runCli(['--rds-json', file, '--region', 'eu-west-1', '--md']);
+  const res = runCli(['--rds-json', file, '--region', 'eu-west-1', '--as-of', '2027-01-01', '--md']);
   assert.equal(res.status, 1, res.stderr);
   const md = res.stdout;
   assert.ok(md.startsWith('# AWS RDS PostgreSQL Extended Support Surcharge Exposure\n'));
@@ -454,6 +475,8 @@ test('--md produces a CFO-ready Markdown report without em dashes', () => {
   assert.match(md, /\$3,924\.48/);
   assert.match(md, /\$7,848\.96/);
   assert.match(md, /\$15,697\.92/);
+  assert.match(md, /Still to pay until Extended Support ends \(counted from 2027-01-01\)/);
+  assert.doesNotMatch(md, /3-year/);
   assert.match(md, /1 Mar 2027/);
   assert.match(md, /1 Mar 2029/);
   assert.ok(!/[\u2013\u2014]/.test(md), 'Markdown report must not contain en or em dashes');
@@ -483,12 +506,13 @@ test('--md clean report exits 0 and states no exposure', () => {
 test('default terminal output shows summary and per-instance figures', () => {
   const dir = tmpDir();
   const file = writeJson(dir, 'rds.json', sampleRdsJson);
-  const res = runCli(['--rds-json', file, '--region', 'us-east-1']);
+  const res = runCli(['--rds-json', file, '--region', 'us-east-1', '--as-of', '2027-01-01']);
   assert.equal(res.status, 1, res.stderr);
   assert.match(res.stdout, /EXPOSURE FOUND: 2 PostgreSQL 11-14 instance/);
   assert.match(res.stdout, /Year 1-2: \$730\.00\/mo \| \$8,760\.00\/yr/);
   assert.match(res.stdout, /Year 3:\s+\$1,460\.00\/mo \| \$17,520\.00\/yr/);
-  assert.match(res.stdout, /3-year total: \$35,040\.00/);
+  assert.match(res.stdout, /Still to pay until Extended Support ends \(counted from 2027-01-01\): \$35,040\.00/);
+  assert.doesNotMatch(res.stdout, /3-year/);
   assert.match(res.stdout, /prod-primary/);
   assert.match(res.stdout, /Primary, Multi-AZ \(x2\)/);
   assert.match(res.stdout, /Read replica \(x1\)/);
@@ -543,7 +567,7 @@ resource "aws_db_instance" "clean_pg16" {
 }
 `,
   });
-  const res = runCliJson(['--repo', dir]);
+  const res = runCliJson(['--repo', dir, '--as-of', '2027-01-01']);
   assert.equal(res.status, 1, res.stderr);
   assert.equal(res.json.summary.exposedInstances, 2);
   assert.equal(res.json.summary.supportedInstances, 1);
@@ -552,7 +576,7 @@ resource "aws_db_instance" "clean_pg16" {
   assert.equal(res.json.summary.monthlyYear12, 1635.2);
   assert.equal(res.json.summary.annualYear12, 19622.4);
   assert.equal(res.json.summary.annualYear3, 39244.8);
-  assert.equal(res.json.summary.threeYearTotal, 78489.6);
+  assert.equal(res.json.summary.remainingTotal, 78489.6);
   assert.deepEqual(res.json.regions, ['eu-west-1']);
   assert.equal(res.json.source.filesScanned.byKind.terraform, 1);
 
@@ -570,7 +594,7 @@ resource "aws_db_instance" "clean_pg16" {
   assert.equal(primary.monthlyYear12, 1308.16);
   assert.equal(primary.annualYear12, 15697.92);
   assert.equal(primary.annualYear3, 31395.84);
-  assert.equal(primary.threeYearTotal, 62791.68);
+  assert.equal(primary.remainingTotal, 62791.68);
 
   assert.equal(replica.role, 'read-replica');
   assert.equal(replica.multiAz, false);
@@ -579,7 +603,7 @@ resource "aws_db_instance" "clean_pg16" {
   assert.equal(replica.monthlyYear12, 327.04);
   assert.equal(replica.annualYear12, 3924.48);
   assert.equal(replica.annualYear3, 7848.96);
-  assert.equal(replica.threeYearTotal, 15697.92);
+  assert.equal(replica.remainingTotal, 15697.92);
 });
 
 test('Terraform scan: clean PG16 and PG17 repo exits 0', () => {
@@ -641,14 +665,14 @@ export class DbStack extends cdk.Stack {
 }
 `,
   });
-  const res = runCliJson(['--repo', dir, '--region', 'us-east-1']);
+  const res = runCliJson(['--repo', dir, '--region', 'us-east-1', '--as-of', '2027-01-01']);
   assert.equal(res.status, 1, res.stderr);
   assert.equal(res.json.summary.exposedInstances, 2);
   assert.equal(res.json.summary.billableVcpus, 18);
   assert.equal(res.json.summary.monthlyYear12, 1314);
   assert.equal(res.json.summary.annualYear12, 15768);
   assert.equal(res.json.summary.annualYear3, 31536);
-  assert.equal(res.json.summary.threeYearTotal, 63072);
+  assert.equal(res.json.summary.remainingTotal, 63072);
 
   const primary = res.json.instances.find((i) => i.id === 'OrdersDb');
   const replica = res.json.instances.find((i) => i.id === 'OrdersReplica');
@@ -697,7 +721,7 @@ class DbStack(Stack):
         )
 `,
   });
-  const res = runCliJson(['--repo', dir, '--region', 'eu-central-1']);
+  const res = runCliJson(['--repo', dir, '--region', 'eu-central-1', '--as-of', '2027-01-01']);
   assert.equal(res.status, 1, res.stderr);
   assert.equal(res.json.summary.exposedInstances, 1);
   const inst = res.json.instances[0];
@@ -773,14 +797,14 @@ Resources:
       SourceDBInstanceIdentifier: !Ref OrdersDb
 `,
   });
-  const res = runCliJson(['--repo', dir, '--region', 'us-west-2']);
+  const res = runCliJson(['--repo', dir, '--region', 'us-west-2', '--as-of', '2027-01-01']);
   assert.equal(res.status, 1, res.stderr);
   assert.equal(res.json.summary.exposedInstances, 2);
   assert.equal(res.json.summary.billableVcpus, 6);
   assert.equal(res.json.summary.monthlyYear12, 438);
   assert.equal(res.json.summary.annualYear12, 5256);
   assert.equal(res.json.summary.annualYear3, 10512);
-  assert.equal(res.json.summary.threeYearTotal, 21024);
+  assert.equal(res.json.summary.remainingTotal, 21024);
   const primary = res.json.instances.find((i) => i.id === 'OrdersDb');
   const replica = res.json.instances.find((i) => i.id === 'OrdersReplica');
   assert.ok(primary);
@@ -820,7 +844,7 @@ test('CloudFormation JSON scan handles Ref parameters and exact pricing', () => 
       2
     ),
   });
-  const res = runCliJson(['--repo', dir, '--region', 'eu-west-1']);
+  const res = runCliJson(['--repo', dir, '--region', 'eu-west-1', '--as-of', '2027-01-01']);
   assert.equal(res.status, 1, res.stderr);
   assert.equal(res.json.summary.exposedInstances, 1);
   const inst = res.json.instances[0];
@@ -832,7 +856,7 @@ test('CloudFormation JSON scan handles Ref parameters and exact pricing', () => 
   assert.equal(inst.monthlyYear12, 654.08);
   assert.equal(inst.annualYear12, 7848.96);
   assert.equal(inst.annualYear3, 15697.92);
-  assert.equal(inst.threeYearTotal, 31395.84);
+  assert.equal(inst.remainingTotal, 31395.84);
 });
 
 test('CDK scan detects AuroraPostgresEngineVersion in DatabaseCluster and as a standalone constant', () => {
@@ -894,7 +918,8 @@ new rds.DatabaseInstance(this, 'ModernDb', {
   assert.equal(res.json.summary.exposedInstances, 0);
   assert.equal(res.json.summary.supportedInstances, 3);
   assert.equal(res.json.summary.scannedInstances, 3);
-  assert.equal(res.json.summary.threeYearTotal, 0);
+  assert.equal(res.json.summary.pricedInstances, 0);
+  assert.equal(res.json.summary.remainingTotal, null);
   assert.deepEqual(res.json.instances, []);
   assert.equal(res.json.source.filesScanned.byKind.terraform, 1);
   assert.equal(res.json.source.filesScanned.byKind.cdk, 1);
@@ -926,7 +951,7 @@ test('CLI usage errors return exit code 2 and help/version return 0', () => {
 
   const version = runCli(['--version']);
   assert.equal(version.status, 0);
-  assert.equal(version.stdout.trim(), '1.1.2');
+  assert.equal(version.stdout.trim(), '1.2.0');
   for (const f of ['package.json', 'package-lock.json']) {
     assert.equal(JSON.parse(fs.readFileSync(path.join(__dirname, f), 'utf8')).version, cli.VERSION);
   }
@@ -999,7 +1024,7 @@ test('footer: last line of terminal output on exposure, never in --json, --md or
 
   const { stdout, stderr, json } = runCliJson(exposed);
   assert.equal(stderr, '');
-  assert.ok(json.summary.threeYearTotal > 0);
+  assert.ok(json.summary.remainingTotal > 0);
   assert.equal(stdout, `${JSON.stringify(json, null, 2)}\n`);
   assert.doesNotMatch(stdout, footer);
   assert.doesNotMatch(runCli([...exposed, '--md']).stdout, footer);
@@ -1055,8 +1080,9 @@ test('major region vCPU and Serverless v2 ACU rates match the AWS price list', (
 
 test('README rate table lists every built-in region with the same rates as the CLI', () => {
   const readme = fs.readFileSync(path.join(__dirname, 'README.md'), 'utf8');
+  const formatRate = (n) => (n == null ? 'n/a' : `$${n.toFixed(4).replace(/0$/, '')}`);
   for (const [region, p] of Object.entries(cli.PRICING)) {
-    const row = `| \`${region}\` | ${p.label} | ${ratesOf(p).map((n) => `$${n.toFixed(3)}`).join(' | ')} |`;
+    const row = `| \`${region}\` | ${p.label} | ${ratesOf(p).map(formatRate).join(' | ')} |`;
     assert.ok(readme.includes(row), row);
   }
   assert.ok(readme.includes(`- ${cli.SUPPORTED_REGIONS.length} regions have built-in rates.`));
@@ -1241,7 +1267,10 @@ module "aurora" {
   assert.equal(res.status, 1, res.stderr);
   assert.deepEqual(brief(res), [['module.aurora/one', 'aurora-postgresql', '14.6', 'db.serverless', null]]);
   assert.match(res.json.instances[0].notes.join(' '), /ACU-hour consumed: \$0\.104 Years 1-2, \$0\.207 Year 3 in eu-central-1/);
-  assert.equal(res.json.summary.annualYear12, 0);
+  assert.equal(res.json.summary.pricedInstances, 0);
+  assert.equal(res.json.summary.unpricedInstances, 1);
+  assert.equal(res.json.summary.annualYear12, null);
+  assert.equal(res.json.summary.remainingTotal, null);
 });
 
 test('Terraform module: in-house wrapper is counted once, from the caller version', () => {
@@ -1410,10 +1439,456 @@ test('unreadable PostgreSQL version prints INCONCLUSIVE instead of CLEAN', () =>
     'main.tf': 'module "db" {\n  source = "terraform-aws-modules/rds/aws"\n  engine = "postgres"\n  engine_version = var.v\n}\n',
   });
   const res = runCli(['--repo', dir]);
-  assert.equal(res.status, 0);
+  assert.equal(res.status, 3);
   assert.match(res.stdout, /^INCONCLUSIVE:/m);
   assert.doesNotMatch(res.stdout, /CLEAN:/);
-  assert.match(runCli(['--repo', dir, '--md']).stdout, /Inconclusive:/);
+  const md = runCli(['--repo', dir, '--md']);
+  assert.equal(md.status, 3);
+  assert.match(md.stdout, /Inconclusive:/);
+});
+
+// ---------------------------------------------------------------------------
+// v1.2.0 repair tests, one per repair point
+// ---------------------------------------------------------------------------
+
+test('repair 1 date: --as-of remaining months, partial month, ended versions and bad dates', () => {
+  const dir = tmpDir();
+  const row = (id, ver) => ({ DBInstanceIdentifier: id, DBInstanceClass: 'db.r6g.xlarge', Engine: 'postgres', EngineVersion: ver, AvailabilityZone: 'us-east-1a', MultiAZ: false });
+  const file = writeJson(dir, 'dates.json', [row('pg13', '13.23'), row('pg14', '14.25')]);
+  const feb = runCliJson(['--rds-json', file, '--as-of', '2027-02-28']);
+  assert.equal(feb.status, 1, feb.stderr);
+  assert.equal(feb.json.asOf, '2027-02-28');
+  assert.equal(feb.json.summary.asOf, '2027-02-28');
+  assert.equal(feb.json.summary.threeYearTotal, undefined);
+  const pg13 = feb.json.instances.find((i) => i.id === 'pg13');
+  const pg14 = feb.json.instances.find((i) => i.id === 'pg14');
+  assert.equal('threeYearTotal' in pg13, false);
+  assert.equal(pg13.chargesStart, '2026-03-01');
+  assert.equal(pg13.chargesEnd, '2029-02-28');
+  assert.equal(pg13.monthsYear12, 12.0357);
+  assert.equal(pg13.monthsYear3, 12);
+  assert.equal(pg13.remainingTotal, 10522.43);
+  assert.equal(pg14.chargesStart, '2027-03-01');
+  assert.equal(pg14.chargesEnd, '2030-02-28');
+  assert.equal(pg14.remainingTotal, 14016);
+  assert.equal(pg14.monthsYear12, 24);
+  assert.equal(pg14.monthsYear3, 12);
+  const earlier = runCliJson(['--rds-json', file, '--as-of', '2027-01-01']);
+  assert.equal(earlier.json.instances.find((i) => i.id === 'pg14').remainingTotal, 14016);
+
+  const pg11 = writeJson(dir, 'pg11.json', [row('pg11', '11.22')]);
+  const ended = runCliJson(['--rds-json', pg11, '--as-of', '2028-03-01']);
+  assert.equal(ended.json.instances[0].remainingTotal, 0);
+  assert.equal(ended.json.instances[0].ended, true);
+  assert.match(ended.json.instances[0].notes.join(' '), /ended on 2027-03-31.*AWS no longer offers it there; look at this instance today/i);
+  const endedText = runCli(['--rds-json', pg11, '--as-of', '2028-03-01']);
+  assert.equal(endedText.status, 1);
+  assert.doesNotMatch(endedText.stdout, /will incur/i);
+  assert.match(endedText.stdout, /NO ACTIVE EXTENDED SUPPORT CHARGE/);
+  const liveText = runCli(['--rds-json', file, '--as-of', '2027-01-01']);
+  assert.match(liveText.stdout, /Still to pay until Extended Support ends \(counted from 2027-01-01\)/);
+  assert.doesNotMatch(liveText.stdout, /3-year/);
+  const liveMd = runCli(['--rds-json', file, '--as-of', '2027-01-01', '--md']);
+  assert.match(liveMd.stdout, /Still to pay until Extended Support ends \(counted from 2027-01-01\)/);
+  assert.doesNotMatch(liveMd.stdout, /3-year/);
+
+  const bad1 = runCli(['--rds-json', file, '--as-of', '2027-02-30']);
+  assert.equal(bad1.status, 2);
+  assert.match(bad1.stderr, /Invalid --as-of date/);
+  const bad2 = runCli(['--rds-json', file, '--as-of', 'tomorrow']);
+  assert.equal(bad2.status, 2);
+});
+
+test('repair 2 unknown is never zero: all unpriced and mixed priced/unpriced', () => {
+  const dir = tmpDir();
+  const serverless = writeJson(dir, 'serverless.json', [
+    { DBInstanceIdentifier: 's1', DBInstanceClass: 'db.serverless', Engine: 'aurora-postgresql', EngineVersion: '14.9', AvailabilityZone: 'eu-west-1a' },
+    { DBInstanceIdentifier: 's2', DBInstanceClass: 'db.serverless', Engine: 'aurora-postgresql', EngineVersion: '14.9', AvailabilityZone: 'eu-west-1b' },
+  ]);
+  const s = runCliJson(['--rds-json', serverless, '--as-of', '2027-01-01']);
+  assert.equal(s.status, 1);
+  assert.equal(s.json.summary.pricedInstances, 0);
+  assert.equal(s.json.summary.unpricedInstances, 2);
+  for (const k of ['hourlyYear12', 'monthlyYear12', 'annualYear12', 'hourlyYear3', 'monthlyYear3', 'annualYear3', 'remainingTotal']) {
+    assert.equal(s.json.summary[k], null, k);
+  }
+  const st = runCli(['--rds-json', serverless, '--as-of', '2027-01-01']);
+  assert.match(st.stdout, /not known, see below/);
+  assert.doesNotMatch(st.stdout, /\$0\.00/);
+  assert.match(st.stdout, /Billable vCPUs: not known/);
+  // An instance without a price whose Extended Support is over is not "will incur".
+  assert.equal(runCliJson(['--rds-json', serverless, '--as-of', '2030-03-01']).json.summary.incurringInstances, 0);
+  const sm = runCli(['--rds-json', serverless, '--as-of', '2027-01-01', '--md']);
+  assert.match(sm.stdout, /not known, see below/);
+  assert.doesNotMatch(sm.stdout, /\$0\.00/);
+
+  const mixed = writeJson(dir, 'mixed.json', [
+    { DBInstanceIdentifier: 'known', DBInstanceClass: 'db.t3.micro', Engine: 'postgres', EngineVersion: '14.9', AvailabilityZone: 'us-east-1a' },
+    { DBInstanceIdentifier: 'mystery', DBInstanceClass: 'db.z9.super', Engine: 'postgres', EngineVersion: '14.9', AvailabilityZone: 'us-east-1a' },
+  ]);
+  const m = runCliJson(['--rds-json', mixed, '--as-of', '2027-01-01']);
+  assert.equal(m.json.summary.pricedInstances, 1);
+  assert.equal(m.json.summary.unpricedInstances, 1);
+  assert.equal(m.json.summary.remainingTotal, 7008);
+  assert.equal(m.json.instances.find((i) => i.id === 'mystery').remainingTotal, null);
+  const mt = runCli(['--rds-json', mixed, '--as-of', '2027-01-01']);
+  assert.match(mt.stdout, /Still to pay until Extended Support ends \(counted from 2027-01-01\): \$7,008\.00 \(1 instance\(s\) left out, no price for them\)/);
+  const mm = runCli(['--rds-json', mixed, '--as-of', '2027-01-01', '--md']);
+  assert.match(mm.stdout, /\*\*Still to pay until Extended Support ends \(counted from 2027-01-01\): \$7,008\.00 \(1 instance\(s\) left out, no price for them\)\*\*/);
+});
+
+test('repair 3 Extended Support switched off is listed, out of sums and counted (JSON, Terraform, CloudFormation, CDK)', () => {
+  const NOTE = /^Extended Support is switched off here\. AWS schedules a required major upgrade instead, with downtime\. If that upgrade fails, AWS switches Extended Support on and the charges start\.$/;
+  const dir = tmpDir();
+  const offRow = (id) => ({ DBInstanceIdentifier: id, DBInstanceClass: 'db.r6g.large', Engine: 'postgres', EngineVersion: '14.9', AvailabilityZone: 'us-east-1a', EngineLifecycleSupport: 'open-source-rds-extended-support-disabled' });
+  const json = writeJson(dir, 'off.json', [offRow('off-json'), { DBInstanceIdentifier: 'on-json', DBInstanceClass: 'db.r6g.large', Engine: 'postgres', EngineVersion: '14.9', AvailabilityZone: 'us-east-1a' }]);
+  const j = runCliJson(['--rds-json', json, '--region', 'us-east-1', '--as-of', '2027-01-01']);
+  assert.equal(j.status, 1);
+  assert.equal(j.json.summary.exposedInstances, 2);
+  assert.equal(j.json.summary.pricedInstances, 1);
+  assert.equal(j.json.summary.extendedSupportOff, 1);
+  assert.equal(j.json.summary.remainingTotal, 7008);
+  const offJ = j.json.instances.find((i) => i.id === 'off-json');
+  assert.equal(offJ.extendedSupportOff, true);
+  assert.equal(offJ.remainingTotal, null);
+  assert.equal(offJ.notes.filter((n) => NOTE.test(n)).length, 1);
+  const text = runCli(['--rds-json', json, '--region', 'us-east-1', '--as-of', '2027-01-01']);
+  assert.match(text.stdout, /Extended Support switched off for 1 instance\(s\), not in totals/);
+
+  const tf = scanRepo({
+    'main.tf': `
+resource "aws_db_instance" "off" {
+  identifier              = "tf-off"
+  engine                  = "postgres"
+  engine_version          = "14.9"
+  instance_class          = "db.r6g.large"
+  engine_lifecycle_support = "open-source-rds-extended-support-disabled"
+}
+resource "aws_rds_cluster" "aurora" {
+  cluster_identifier       = "aur-off"
+  engine                   = "aurora-postgresql"
+  engine_version           = "14.9"
+  engine_lifecycle_support = "open-source-rds-extended-support-disabled"
+}
+resource "aws_rds_cluster_instance" "a" {
+  identifier         = "aur-off-a"
+  cluster_identifier = aws_rds_cluster.aurora.id
+  instance_class     = "db.r6g.large"
+}
+resource "aws_rds_cluster_instance" "b" {
+  identifier         = "aur-off-b"
+  cluster_identifier = aws_rds_cluster.aurora.id
+  instance_class     = "db.r6g.large"
+}
+`,
+  });
+  assert.equal(tf.json.summary.extendedSupportOff, 3);
+  assert.equal(tf.json.summary.pricedInstances, 0);
+  assert.equal(tf.json.summary.remainingTotal, null);
+  assert.ok(tf.json.instances.every((i) => i.extendedSupportOff === true && i.notes.some((n) => NOTE.test(n))));
+
+  const cfnYaml = scanRepo({
+    'a.yaml': `Resources:
+  OffDb:
+    Type: AWS::RDS::DBInstance
+    Properties:
+      Engine: postgres
+      EngineVersion: '14.9'
+      DBInstanceClass: db.r6g.large
+      EngineLifecycleSupport: open-source-rds-extended-support-disabled
+  OffCluster:
+    Type: AWS::RDS::DBCluster
+    Properties:
+      Engine: aurora-postgresql
+      EngineVersion: '14.9'
+      EngineLifecycleSupport: open-source-rds-extended-support-disabled
+  W:
+    Type: AWS::RDS::DBInstance
+    Properties:
+      Engine: aurora-postgresql
+      DBClusterIdentifier: !Ref OffCluster
+      DBInstanceClass: db.r6g.large
+  R:
+    Type: AWS::RDS::DBInstance
+    Properties:
+      Engine: aurora-postgresql
+      DBClusterIdentifier: !Ref OffCluster
+      DBInstanceClass: db.r6g.large
+`,
+  });
+  assert.equal(cfnYaml.json.summary.extendedSupportOff, 3);
+  assert.equal(cfnYaml.json.summary.remainingTotal, null);
+  const cfnJson = scanRepo({
+    'a.json': JSON.stringify({
+      Resources: {
+        OffDb: { Type: 'AWS::RDS::DBInstance', Properties: { Engine: 'postgres', EngineVersion: '14.9', DBInstanceClass: 'db.r6g.large', EngineLifecycleSupport: 'open-source-rds-extended-support-disabled' } },
+      },
+    }),
+  });
+  assert.equal(cfnJson.json.summary.extendedSupportOff, 1);
+
+  const cdkTs = scanRepo({
+    's.ts': `new rds.DatabaseInstance(this, 'OffTs', {
+  engine: rds.DatabaseInstanceEngine.postgres({ version: rds.PostgresEngineVersion.VER_14_9 }),
+  instanceType: ec2.InstanceType.of(ec2.InstanceClass.R6G, ec2.InstanceSize.LARGE),
+  engineLifecycleSupport: rds.EngineLifecycleSupport.OPEN_SOURCE_RDS_EXTENDED_SUPPORT_DISABLED,
+});
+new rds.DatabaseCluster(this, 'OffClusterTs', {
+  engine: rds.DatabaseClusterEngine.auroraPostgres({ version: rds.AuroraPostgresEngineVersion.VER_14_9 }),
+  writer: rds.ClusterInstance.provisioned('writer', { instanceType: ec2.InstanceType.of(ec2.InstanceClass.R6G, ec2.InstanceSize.LARGE) }),
+  engineLifecycleSupport: rds.EngineLifecycleSupport.OPEN_SOURCE_RDS_EXTENDED_SUPPORT_DISABLED,
+});
+`,
+  });
+  assert.equal(cdkTs.json.summary.extendedSupportOff, 2);
+  const cdkPy = scanRepo({
+    's.py': `rds.DatabaseInstance(self, "OffPy",
+    engine=rds.DatabaseInstanceEngine.postgres(version=rds.PostgresEngineVersion.VER_14_9),
+    instance_type=ec2.InstanceType.of(ec2.InstanceClass.R6G, ec2.InstanceSize.LARGE),
+    engine_lifecycle_support=rds.EngineLifecycleSupport.OPEN_SOURCE_RDS_EXTENDED_SUPPORT_DISABLED)
+rds.DatabaseInstance(self, "OffPyString",
+    engine=rds.DatabaseInstanceEngine.postgres(version=rds.PostgresEngineVersion.VER_14_9),
+    instance_type=ec2.InstanceType.of(ec2.InstanceClass.R6G, ec2.InstanceSize.LARGE),
+    engine_lifecycle_support='open-source-rds-extended-support-disabled')
+`,
+  });
+  assert.equal(cdkPy.json.summary.extendedSupportOff, 2);
+});
+
+test('repair 4 regions: the four added regions are priced and no-region is warned once', () => {
+  assert.equal(cli.SUPPORTED_REGIONS.length, 40);
+  const expected = {
+    'sa-west-1': ['sa-west-1a', 0.11, 0.22, 160.6, 7708.8],
+    'eu-central-1-ist-1': ['eu-central-1-ist-1a', 0.128, 0.256, 186.88, 8970.24],
+    'ap-southeast-1-han-1': ['ap-southeast-1-han-1a', 0.12, 0.24, 175.2, 8409.6],
+    'us-west-2-lax-1': ['us-west-2-lax-1a', 0.12, 0.24, 175.2, 8409.6],
+  };
+  for (const [region, [az, r12, r3, monthly, remaining]] of Object.entries(expected)) {
+    const file = writeJson(tmpDir(), 'r.json', [{ DBInstanceIdentifier: 'r-' + region, DBInstanceClass: 'db.r6g.large', Engine: 'postgres', EngineVersion: '14.9', AvailabilityZone: az }]);
+    const res = runCliJson(['--rds-json', file, '--as-of', '2027-01-01']);
+    assert.equal(res.status, 1, res.stderr);
+    assert.equal(res.json.region, region);
+    assert.deepEqual(res.json.warnings, []);
+    assert.equal(res.json.instances[0].ratePerVcpuHourYear12, r12);
+    assert.equal(res.json.instances[0].ratePerVcpuHourYear3, r3);
+    assert.equal(res.json.summary.monthlyYear12, monthly);
+    assert.equal(res.json.summary.remainingTotal, remaining);
+  }
+  const noRegion = writeJson(tmpDir(), 'nr.json', [
+    { DBInstanceIdentifier: 'nr1', DBInstanceClass: 'db.t3.micro', Engine: 'postgres', EngineVersion: '14.9' },
+    { DBInstanceIdentifier: 'nr2', DBInstanceClass: 'db.t3.micro', Engine: 'postgres', EngineVersion: '14.9' },
+  ]);
+  const nr = runCliJson(['--rds-json', noRegion, '--as-of', '2027-01-01']);
+  assert.equal(nr.json.region, 'us-east-1');
+  assert.equal(nr.json.warnings.filter((w) => w === 'WARN: no region found, us-east-1 prices used, give --region').length, 1);
+  const tf = scanRepo({ 'main.tf': 'resource "aws_db_instance" "d" {\n  engine = "postgres"\n  engine_version = "14.9"\n  instance_class = "db.t3.micro"\n}\n' }, null);
+  assert.equal(tf.json.region, 'us-east-1');
+  assert.equal(tf.json.warnings.filter((w) => /no region found, us-east-1 prices used, give --region/.test(w)).length, 1);
+});
+
+test('repair 5 classes: full AWS vCPU map, all 74 old entries unchanged, Multi-AZ DB cluster members labelled', () => {
+  const old74 = [
+  ['db.t3.micro', 2], ['db.t3.small', 2], ['db.t3.medium', 2], ['db.t3.large', 2], ['db.t3.xlarge', 4], ['db.t3.2xlarge', 8],
+  ['db.t4g.micro', 2], ['db.t4g.small', 2], ['db.t4g.medium', 2], ['db.t4g.large', 2], ['db.t4g.xlarge', 4], ['db.t4g.2xlarge', 8],
+  ['db.m5.large', 2], ['db.m5.xlarge', 4], ['db.m5.2xlarge', 8], ['db.m5.4xlarge', 16], ['db.m5.8xlarge', 32], ['db.m5.12xlarge', 48],
+  ['db.m5.16xlarge', 64], ['db.m5.24xlarge', 96], ['db.m6g.large', 2], ['db.m6g.xlarge', 4], ['db.m6g.2xlarge', 8], ['db.m6g.4xlarge', 16],
+  ['db.m6g.8xlarge', 32], ['db.m6g.12xlarge', 48], ['db.m6g.16xlarge', 64], ['db.m6i.large', 2], ['db.m6i.xlarge', 4], ['db.m6i.2xlarge', 8],
+  ['db.m6i.4xlarge', 16], ['db.m6i.8xlarge', 32], ['db.m6i.12xlarge', 48], ['db.m6i.16xlarge', 64], ['db.m6i.24xlarge', 96], ['db.m6i.32xlarge', 128],
+  ['db.m7g.large', 2], ['db.m7g.xlarge', 4], ['db.m7g.2xlarge', 8], ['db.m7g.4xlarge', 16], ['db.m7g.8xlarge', 32], ['db.m7g.12xlarge', 48],
+  ['db.m7g.16xlarge', 64], ['db.r5.large', 2], ['db.r5.xlarge', 4], ['db.r5.2xlarge', 8], ['db.r5.4xlarge', 16], ['db.r5.8xlarge', 32],
+  ['db.r5.12xlarge', 48], ['db.r5.16xlarge', 64], ['db.r5.24xlarge', 96], ['db.r6g.large', 2], ['db.r6g.xlarge', 4], ['db.r6g.2xlarge', 8],
+  ['db.r6g.4xlarge', 16], ['db.r6g.8xlarge', 32], ['db.r6g.12xlarge', 48], ['db.r6g.16xlarge', 64], ['db.r6i.large', 2], ['db.r6i.xlarge', 4],
+  ['db.r6i.2xlarge', 8], ['db.r6i.4xlarge', 16], ['db.r6i.8xlarge', 32], ['db.r6i.12xlarge', 48], ['db.r6i.16xlarge', 64], ['db.r6i.24xlarge', 96],
+  ['db.r6i.32xlarge', 128], ['db.r7g.large', 2], ['db.r7g.xlarge', 4], ['db.r7g.2xlarge', 8], ['db.r7g.4xlarge', 16], ['db.r7g.8xlarge', 32],
+  ['db.r7g.12xlarge', 48], ['db.r7g.16xlarge', 64],
+  ];
+  assert.equal(old74.length, 74);
+  for (const [cls, vcpus] of old74) assert.equal(cli.lookupVcpu(cls), vcpus, cls);
+  assert.equal(Object.keys(cli.VCPU_TABLE).length, 316);
+  const added = {
+    'db.x2g.large': 2, 'db.x2g.2xlarge': 8, 'db.m5d.large': 2, 'db.c6gd.medium': 1, 'db.m2.4xlarge': 8,
+    'db.t2.micro': 1, 'db.r7i.48xlarge': 192, 'db.m8g.24xlarge': 96, 'db.r6idn.16xlarge': 64, 'db.x2iedn.xlarge': 4,
+  };
+  for (const [cls, vcpus] of Object.entries(added)) assert.equal(cli.lookupVcpu(cls), vcpus, cls);
+
+  const file = writeJson(tmpDir(), 'maz.json', [
+    { DBInstanceIdentifier: 'maz-w', DBInstanceClass: 'db.m5d.large', Engine: 'postgres', EngineVersion: '14.9', AvailabilityZone: 'us-east-1a', DBClusterIdentifier: 'maz-1', MultiAZ: true },
+    { DBInstanceIdentifier: 'maz-r1', DBInstanceClass: 'db.m5d.large', Engine: 'postgres', EngineVersion: '14.9', AvailabilityZone: 'us-east-1b', DBClusterIdentifier: 'maz-1' },
+    { DBInstanceIdentifier: 'maz-r2', DBInstanceClass: 'db.m5d.large', Engine: 'postgres', EngineVersion: '14.9', AvailabilityZone: 'us-east-1c', DBClusterIdentifier: 'maz-1' },
+  ]);
+  const res = runCliJson(['--rds-json', file, '--as-of', '2027-01-01']);
+  assert.equal(res.status, 1);
+  assert.equal(res.json.summary.exposedInstances, 3);
+  assert.equal(res.json.summary.billableVcpus, 6);
+  assert.equal(res.json.summary.remainingTotal, 21024);
+  for (const i of res.json.instances) {
+    assert.equal(i.billingMode, 'multi-az-cluster-member');
+    assert.equal(i.billableVcpus, 2);
+    assert.equal(cli.billingLabel(i), 'Multi-AZ DB cluster member (x1)');
+  }
+  const text = runCli(['--rds-json', file, '--as-of', '2027-01-01']);
+  assert.match(text.stdout, /Multi-AZ DB cluster member \(x1\)/);
+});
+
+test('repair 6 unreadable Multi-AZ is priced as Single-AZ with a warning in Terraform, CDK TS, CDK Python and CloudFormation', () => {
+  const tf = scanRepo({
+    'main.tf': 'variable "ha" {}\nresource "aws_db_instance" "db" {\n  identifier = "ha-db"\n  engine = "postgres"\n  engine_version = "14.9"\n  instance_class = "db.r6g.large"\n  multi_az = var.ha\n}\n',
+  });
+  assert.equal(tf.json.summary.billableVcpus, 2);
+  assert.equal(tf.json.warnings.filter((w) => /aws_db_instance\.db \(ha-db\) multi_az could not be read; priced as Single-AZ; the real price is double if Multi-AZ is on\./.test(w)).length, 1);
+
+  const ts = scanRepo({
+    'a.ts': `new rds.DatabaseInstance(this, 'TsCond', {
+  engine: rds.DatabaseInstanceEngine.postgres({ version: rds.PostgresEngineVersion.VER_14_9 }),
+  instanceType: ec2.InstanceType.of(ec2.InstanceClass.R6G, ec2.InstanceSize.LARGE),
+  multiAz: props.multiAz,
+});`,
+  });
+  assert.equal(ts.json.summary.billableVcpus, 2);
+  assert.equal(ts.json.warnings.filter((w) => /CDK DatabaseInstance "TsCond" multiAz could not be read; priced as Single-AZ; the real price is double if Multi-AZ is on\./.test(w)).length, 1);
+
+  const py = scanRepo({
+    'a.py': `rds.DatabaseInstance(self, "PyCond",
+    engine=rds.DatabaseInstanceEngine.postgres(version=rds.PostgresEngineVersion.VER_14_9),
+    instance_type=ec2.InstanceType.of(ec2.InstanceClass.R6G, ec2.InstanceSize.LARGE),
+    multi_az=ha)`,
+  });
+  assert.equal(py.json.summary.billableVcpus, 2);
+  assert.equal(py.json.warnings.filter((w) => /CDK DatabaseInstance "PyCond" multiAz could not be read; priced as Single-AZ; the real price is double if Multi-AZ is on\./.test(w)).length, 1);
+
+  const cfn = scanRepo({
+    'a.yaml': `Parameters:
+  MultiAz:
+    Type: String
+Resources:
+  CfnCond:
+    Type: AWS::RDS::DBInstance
+    Properties:
+      Engine: postgres
+      EngineVersion: '14.9'
+      DBInstanceClass: db.r6g.large
+      MultiAZ: !Ref MultiAz
+`,
+  });
+  assert.equal(cfn.json.summary.billableVcpus, 2);
+  assert.equal(cfn.json.warnings.filter((w) => /CloudFormation resource CfnCond MultiAZ could not be read; priced as Single-AZ; the real price is double if Multi-AZ is on\./.test(w)).length, 1);
+
+  const cfnJson = scanRepo({
+    'a.json': JSON.stringify({
+      Parameters: { MultiAz: { Type: 'String' } },
+      Resources: {
+        CfnJsonCond: { Type: 'AWS::RDS::DBInstance', Properties: { Engine: 'postgres', EngineVersion: '14.9', DBInstanceClass: 'db.r6g.large', MultiAZ: { Ref: 'MultiAz' } } },
+      },
+    }),
+  });
+  assert.equal(cfnJson.json.summary.billableVcpus, 2);
+  assert.equal(cfnJson.json.warnings.filter((w) => /CloudFormation resource CfnJsonCond MultiAZ could not be read; priced as Single-AZ; the real price is double if Multi-AZ is on\./.test(w)).length, 1);
+});
+
+test('repair 7 pending major upgrade note and money unchanged', () => {
+  const file = writeJson(tmpDir(), 'pending.json', [
+    { DBInstanceIdentifier: 'p16', DBInstanceClass: 'db.r6g.xlarge', Engine: 'postgres', EngineVersion: '14.9', AvailabilityZone: 'us-east-1a', PendingModifiedValues: { EngineVersion: '16.4' } },
+    { DBInstanceIdentifier: 'p14', DBInstanceClass: 'db.r6g.xlarge', Engine: 'postgres', EngineVersion: '14.9', AvailabilityZone: 'us-east-1a', PendingModifiedValues: { EngineVersion: '14.20' } },
+  ]);
+  const res = runCliJson(['--rds-json', file, '--as-of', '2027-01-01']);
+  const p16 = res.json.instances.find((i) => i.id === 'p16');
+  const p14 = res.json.instances.find((i) => i.id === 'p14');
+  assert.match(p16.notes.join(' '), /Pending change to EngineVersion 16\.4 in PendingModifiedValues\. The charge ends once this upgrade is applied\./);
+  assert.match(p14.notes.join(' '), /Pending change to EngineVersion 14\.20 in PendingModifiedValues\./);
+  assert.doesNotMatch(p14.notes.join(' '), /charge ends once/);
+  assert.equal(p16.remainingTotal, 14016);
+  assert.equal(p14.remainingTotal, 14016);
+  assert.equal(res.json.summary.remainingTotal, 28032);
+});
+
+test('repair 8 count cap is 1000 with a warning above it', () => {
+  const ok = scanRepo({ 'main.tf': 'resource "aws_db_instance" "many" {\n  count = 150\n  engine = "postgres"\n  engine_version = "14.9"\n  instance_class = "db.t3.micro"\n}\n' });
+  assert.equal(ok.json.summary.exposedInstances, 150);
+  assert.deepEqual(ok.json.warnings, []);
+  const capped = scanRepo({ 'main.tf': 'resource "aws_db_instance" "many" {\n  count = 1500\n  engine = "postgres"\n  engine_version = "14.9"\n  instance_class = "db.t3.micro"\n}\n' });
+  assert.equal(capped.status, 1);
+  assert.equal(capped.json.summary.exposedInstances, 1000);
+  assert.equal(capped.json.instances.at(-1).id, 'aws_db_instance.many-1000');
+  assert.equal(capped.json.warnings.filter((w) => /aws_db_instance\.many count 1500 is above 1000; capped at 1000\./.test(w)).length, 1);
+  const mod = scanRepo({ 'main.tf': 'module "aurora" {\n  source = "terraform-aws-modules/rds-aurora/aws"\n  engine = "aurora-postgresql"\n  engine_version = "14.9"\n  instance_class = "db.r6g.large"\n  cluster_size = 1005\n}\n' });
+  assert.equal(mod.json.summary.exposedInstances, 1000);
+  assert.equal(mod.json.warnings.filter((w) => /module\.aurora cluster_size 1005 is above 1000; capped at 1000\./.test(w)).length, 1);
+  const cdk = scanRepo({ 'a.ts': "new rds.DatabaseCluster(this, 'Big', { engine: rds.DatabaseClusterEngine.auroraPostgres({ version: rds.AuroraPostgresEngineVersion.VER_14_9 }), instances: 1005, instanceProps: { instanceType: ec2.InstanceType.of(ec2.InstanceClass.R6G, ec2.InstanceSize.LARGE) } });" });
+  assert.equal(cdk.json.summary.exposedInstances, 1000);
+  assert.equal(cdk.json.warnings.filter((w) => /CDK DatabaseCluster "Big": instances 1005 is above 1000; capped at 1000\./.test(w)).length, 1);
+});
+
+test('repair 9 PostgreSQL 10 and older are listed and left out of the sums', () => {
+  const file = writeJson(tmpDir(), 'old.json', [
+    { DBInstanceIdentifier: 'pg10', DBInstanceClass: 'db.t3.micro', Engine: 'postgres', EngineVersion: '10.21', AvailabilityZone: 'us-east-1a' },
+    { DBInstanceIdentifier: 'pg96', DBInstanceClass: 'db.t3.micro', Engine: 'postgres', EngineVersion: '9.6.24', AvailabilityZone: 'us-east-1a' },
+  ]);
+  const res = runCliJson(['--rds-json', file, '--region', 'us-east-1', '--as-of', '2027-01-01']);
+  assert.equal(res.status, 1);
+  assert.equal(res.json.summary.exposedInstances, 2);
+  assert.equal(res.json.summary.pricedInstances, 0);
+  assert.equal(res.json.summary.unpricedInstances, 2);
+  assert.equal(res.json.summary.remainingTotal, null);
+  assert.equal(res.json.summary.monthlyYear12, null);
+  for (const i of res.json.instances) {
+    assert.equal(i.calendar, null);
+    assert.equal(i.billableVcpus, null);
+    assert.equal(i.remainingTotal, null);
+  }
+  assert.ok(res.json.warnings.some((w) => /Instance pg10: PostgreSQL 10 is older than the tracked PG 11-14 calendar; listed here and left out of the sums\./.test(w)));
+  assert.ok(res.json.warnings.some((w) => /Instance pg96: PostgreSQL 9 is older than the tracked PG 11-14 calendar; listed here and left out of the sums\./.test(w)));
+  const tf = scanRepo({ 'main.tf': 'resource "aws_db_instance" "old" {\n  engine = "postgres"\n  engine_version = "10.18"\n  instance_class = "db.t3.micro"\n}\n' });
+  assert.equal(tf.json.summary.unpricedInstances, 1);
+  assert.equal(tf.json.summary.remainingTotal, null);
+  assert.match(tf.json.warnings.join(' '), /aws_db_instance\.old uses PostgreSQL 10, older than the tracked PG 11-14 calendar; listed here and left out of the sums\./);
+  const cfn = scanRepo({ 'a.yaml': "Resources:\n  OldCfn:\n    Type: AWS::RDS::DBInstance\n    Properties:\n      Engine: postgres\n      EngineVersion: '10.21'\n      DBInstanceClass: db.t3.micro\n" });
+  assert.equal(cfn.json.summary.unpricedInstances, 1);
+  assert.equal(cfn.json.summary.remainingTotal, null);
+  assert.match(cfn.json.warnings.join(' '), /CloudFormation resource OldCfn uses PostgreSQL 10, older than the tracked PG 11-14 calendar; listed here and left out of the sums\./);
+  const cdk = scanRepo({ 'a.ts': "new rds.DatabaseInstance(this, 'OldTs', { engine: rds.DatabaseInstanceEngine.postgres({ version: rds.PostgresEngineVersion.VER_10_21 }), instanceType: ec2.InstanceType.of(ec2.InstanceClass.T3, ec2.InstanceSize.MICRO), multiAz: false });" });
+  assert.equal(cdk.json.summary.unpricedInstances, 1);
+  assert.equal(cdk.json.summary.remainingTotal, null);
+  assert.match(cdk.json.warnings.join(' '), /CDK DatabaseInstance "OldTs" uses PostgreSQL 10, older than the tracked PG 11-14 calendar; listed here and left out of the sums\./);
+});
+
+test('repair 10 INCONCLUSIVE exits 3 and a broken CloudFormation-like .json is never CLEAN', () => {
+  const tfDir = tmpDir();
+  writeFiles(tfDir, { 'main.tf': 'resource "aws_db_instance" "x" {\n  engine = "postgres"\n  engine_version = var.v\n}\n' });
+  for (const args of [[], ['--md'], ['--json']]) {
+    const res = runCli(['--repo', tfDir, ...args]);
+    assert.equal(res.status, 3, JSON.stringify(args));
+  }
+  const brokenDir = tmpDir();
+  writeFiles(brokenDir, { 'template.json': '{"AWSTemplateFormatVersion": "2010-09-09", "Resources": {"Db": {"Type": "AWS::RDS::DBInstance", ' });
+  const broken = runCli(['--repo', brokenDir]);
+  assert.equal(broken.status, 3);
+  assert.match(broken.stdout, /^INCONCLUSIVE:/m);
+  assert.doesNotMatch(broken.stdout, /CLEAN:/);
+  assert.match(broken.stdout, /template\.json: JSON file has CloudFormation markers but could not be parsed; skipped\./);
+  const brokenJson = runCliJson(['--repo', brokenDir]);
+  assert.equal(brokenJson.status, 3);
+  assert.ok(brokenJson.json.warnings.some((w) => /could not be parsed; skipped\.$/.test(w)));
+  const plainBrokenDir = tmpDir();
+  writeFiles(plainBrokenDir, { 'other.json': '{ not json' });
+  const plainBroken = runCli(['--repo', plainBrokenDir]);
+  assert.equal(plainBroken.status, 0);
+  assert.match(plainBroken.stdout, /^CLEAN:/m);
+});
+
+test('repair 11 README states the new behaviour and only what AWS says about discounts', () => {
+  const readme = fs.readFileSync(path.join(__dirname, 'README.md'), 'utf8');
+  assert.match(readme, /--as-of <YYYY-MM-DD>/);
+  assert.match(readme, /- 40 regions have built-in rates\./);
+  assert.match(readme, /ap-southeast-6/);
+  assert.match(readme, /not known, see below/);
+  assert.match(readme, /INCONCLUSIVE/);
+  assert.match(readme, /\| 3 \|/);
+  assert.doesNotMatch(readme, /Savings Plan/i);
+  assert.match(readme, /https:\/\/aws\.amazon\.com\/rds\/postgresql\/pricing\//);
+  assert.doesNotMatch(readme, /3-year total/i);
+  assert.doesNotMatch(readme, /Estimated 3-year/i);
+  assert.match(readme, /extendedSupportOff/);
+  assert.match(readme, /engineLifecycleSupport/);
 });
 
 (async () => {
