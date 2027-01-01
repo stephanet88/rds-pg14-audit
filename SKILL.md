@@ -18,40 +18,40 @@ Find RDS and Aurora PostgreSQL 11 to 14 instances and estimate the Extended Supp
 
 Needs Node.js 20 or newer. No dependencies, no network calls by the CLI itself.
 
-Both commands are pinned to the v1.1.2 commit. Keep the full SHA, do not swap it for a branch.
+Both commands are pinned to the v1.2.0 commit. Keep the full SHA, do not swap it for a branch.
 
 Scan a Terraform, CDK or CloudFormation repo:
 
 ```bash
-npx --yes --allow-git=root github:stephanet88/rds-pg14-audit#4c6b0e48d0a5035c93cc7cbf98fbe5515078ce49 --repo ./infra --json
+npx --yes --allow-git=root github:stephanet88/rds-pg14-audit#373c1a25e1c22fa6690e2c16f5ddb8cedbbe8783 --repo ./infra --json
 ```
 
 Or audit live instances:
 
 ```bash
 aws rds describe-db-instances --region us-east-1 --output json \
-  | npx --yes --allow-git=root github:stephanet88/rds-pg14-audit#4c6b0e48d0a5035c93cc7cbf98fbe5515078ce49 --rds-json - --region us-east-1 --json
+  | npx --yes --allow-git=root github:stephanet88/rds-pg14-audit#373c1a25e1c22fa6690e2c16f5ddb8cedbbe8783 --rds-json - --region us-east-1 --json
 ```
 
 npm 12 needs `--allow-git=root`. Older npm versions ignore it, some with a warning on stderr. If npx is blocked, clone and run directly:
 
 ```bash
 git clone https://github.com/stephanet88/rds-pg14-audit.git /tmp/rds-pg14-audit \
-  && git -C /tmp/rds-pg14-audit checkout --detach 4c6b0e48d0a5035c93cc7cbf98fbe5515078ce49 \
+  && git -C /tmp/rds-pg14-audit checkout --detach 373c1a25e1c22fa6690e2c16f5ddb8cedbbe8783 \
   && node /tmp/rds-pg14-audit/cli.js --repo ./infra --json
 ```
 
-Regions: leave `--region` out for repo scans so the CLI reads it from the provider. If the repo does not set one, ask the user and pass `--region`. 36 regions have built-in rates (`--help` lists them). A detected region without rates falls back to `us-east-1` rates with a `WARN` entry in `warnings`: report those amounts as a baseline estimate, not the real regional cost.
+Regions: leave `--region` out for repo scans so the CLI reads it from the provider. If the repo does not set one, ask the user and pass `--region`. 40 regions have built-in rates (`--help` lists them). A detected region without rates falls back to `us-east-1` rates with a `WARN` entry in `warnings`: report those amounts as a baseline estimate, not the real regional cost.
 
-Exit codes: `0` no PostgreSQL 11 to 14 found, `1` exposure found, `2` usage or input error. Exit 1 is a normal audit result, not a crash. If `warnings` has entries ending in `skipped.`, do not call the repo clean: those databases could not be checked.
+Exit codes: `0` no PostgreSQL 11 to 14 found, `1` exposure found, `2` usage or input error, `3` nothing found but some databases could not be read. Exit 1 is a normal audit result, not a crash. If `warnings` has entries ending in `skipped.`, do not call the repo clean: those databases could not be checked.
 
 Use `--md` instead of `--json` for a Markdown report for finance.
 
 ## Report
 
-1. From `summary`: exposed instances, billable vCPUs, monthly and annual cost in years 1 and 2, year 3 cost, three-year total. Amounts are in USD.
+1. From `summary`: exposed instances, billable vCPUs, monthly and annual cost in years 1 and 2, year 3 cost, and `remainingTotal`, what is still to pay from `asOf` until Extended Support ends. Amounts are in USD. `null` means not known, never report it as 0.
 2. A table from `instances`, most expensive first: `id`, `engineVersion`, `instanceClass`, `role`, `multiAz`, `region`, `annualYear12`, `file:line`.
-3. Everything in `warnings`, plus the count of `unknownVcpuInstances`, which are excluded from the totals.
+3. Everything in `warnings`, plus the count of `unpricedInstances`, which are left out of the totals, and of `extendedSupportOff`: AWS upgrades those itself, with downtime.
 4. Caveats: compute surcharge only, IaC scanning is pattern based, and current AWS pricing should be checked before budgeting.
 
 ## Getting off PostgreSQL 14
